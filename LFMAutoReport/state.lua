@@ -124,6 +124,25 @@ function STATE.addDriver(carIndex)
     table.insert(STATE.init.selectedDrivers, newDriver(carIndex, d1.startSec, d1.endSec))
 end
 
+-- Sets up the perspective view for an incident. Driver 1 (the focused car) goes back to
+-- following the replay, with driver1Length as its length (the caller jumps the replay to
+-- Driver 1's start). The added drivers are replaced by `others`, a list of
+-- {carIndex = , startSec = , endSec = }, each with its own time range.
+function STATE.setIncidentPerspectives(driver1Length, others)
+    STATE.setDriver1Locked(false)
+    STATE.init.incidentDurationSec = math.max(MIN_GAP_SEC, driver1Length)
+    for i = #STATE.init.selectedDrivers, 2, -1 do
+        table.remove(STATE.init.selectedDrivers, i)
+    end
+    local maxSec = utils.replayMaxSec()
+    for _, o in ipairs(others) do
+        local startSec = math.max(0, o.startSec)
+        local endSec = math.max(startSec + MIN_GAP_SEC, o.endSec)
+        if maxSec and endSec > maxSec then endSec = maxSec end
+        table.insert(STATE.init.selectedDrivers, newDriver(o.carIndex, startSec, endSec))
+    end
+end
+
 -- Index of the car in selectedDrivers (1 = Driver 1), or nil if it isn't selected.
 function STATE.findDriverIndex(carIndex)
     for i, d in ipairs(STATE.init.selectedDrivers) do
@@ -183,10 +202,11 @@ function STATE.initializeCapturePass()
     STATE.running.runTimer = 0
 end
 
-local function buildPasses()
+-- onlyDriver: build passes for just that selectedDrivers index (a preview), or all if nil.
+local function buildPasses(onlyDriver)
     local passes = {}
     for driverIndex, d in ipairs(STATE.init.selectedDrivers) do
-        for _, cam in ipairs(d.cameras) do
+        for _, cam in ipairs((onlyDriver == nil or onlyDriver == driverIndex) and d.cameras or {}) do
             table.insert(passes, {
                 driverIndex = driverIndex,
                 carIndex = d.carIndex,
@@ -199,8 +219,11 @@ local function buildPasses()
     return passes
 end
 
-function STATE.startReplayJob()
+-- previewDriver: a selectedDrivers index to play just that driver's perspective, exactly as
+-- it would be recorded; nil to play every driver for the real capture.
+function STATE.startReplayJob(previewDriver)
     if STATE.running.isExecuting then return end
+    STATE.running.previewDriver = previewDriver
 
     STATE.syncDriver1()
     local sim = ac.getSim()
@@ -214,7 +237,7 @@ function STATE.startReplayJob()
     STATE.init.originalCam = sim.cameraMode
     STATE.init.originalDrivableCam = sim.driveableCameraMode
 
-    STATE.running.passes = buildPasses()
+    STATE.running.passes = buildPasses(previewDriver)
 
     if sim.replayPlaybackRate < 1 then
         ac.trySimKeyPressCommand("Pause Replay")
@@ -244,6 +267,7 @@ function STATE.cleanup()
     STATE.running.runTimer = 0
     STATE.running.currentPass = 0
     STATE.running.passes = {}
+    STATE.running.previewDriver = nil
 end
 
 return STATE

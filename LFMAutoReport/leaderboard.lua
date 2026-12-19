@@ -2,9 +2,7 @@
 -- current perspective (cars ahead on track above it, cars behind below it).
 local state = require("state")
 
-local LEADERBOARD = {
-    WIDTH = 290,
-}
+local LEADERBOARD = {}
 
 local ROW_H = 22
 local POS_W = 32
@@ -75,6 +73,10 @@ local function rowView(row, width)
     local clicked = ui.invisibleButton("##name", vec2(nameW, ROW_H))
     local hovered = ui.itemHovered()
     ui.popID()
+    if hovered then
+        ui.setTooltip(row.isFocused and "This is the car being viewed (Driver 1)"
+            or "Click to view this car (it becomes Driver 1)")
+    end
     if clicked then
         ac.focusCar(row.carIndex)
     end
@@ -118,12 +120,19 @@ local function rowView(row, width)
     ui.dummy(vec2(width, ROW_H))
 end
 
-function LEADERBOARD.render(sim)
-    ui.pushFont(ui.Font.Title)
-    ui.text("Relative")
-    ui.popFont()
-    ui.dummy(vec2(0, 4))
+-- Row width needed to show every connected driver's full name.
+function LEADERBOARD.requiredWidth(sim)
+    local longest = 0
+    for i = 0, sim.carsCount - 1 do
+        local car = ac.getCar(i)
+        if car and car.isConnected then
+            longest = math.max(longest, ui.measureText(ac.getDriverName(i)).x)
+        end
+    end
+    return POS_W + longest + DELTA_W + BUTTON_W + 8
+end
 
+function LEADERBOARD.render(sim)
     local width = ui.availableSpaceX()
     for _, row in ipairs(computeRows(sim)) do
         rowView(row, width)

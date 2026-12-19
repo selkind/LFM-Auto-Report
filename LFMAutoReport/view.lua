@@ -1,9 +1,27 @@
 local state = require("state")
 local utils = require("utils")
 local leaderboard = require("leaderboard")
+local timeline = require("timeline")
 
 local VIEW = {}
 
+local REPORT_WIDTH = 270   -- report column (Driver 1, perspectives, Start button)
+local SIDE_MIN_WIDTH = 200 -- Timeline and Relative columns never get narrower than this
+local COLUMN_GAP = 8       -- default horizontal item spacing between the two columns
+local TEXT_SLACK = 8       -- a few pixels so text measured to the pixel isn't cut off with "..."
+-- Space each side column's padding, border and scrollbar take. Starts as an estimate and is
+-- measured from the real layout every frame, per column, since only one may be scrolling.
+local sideOverhead = {timelineColumn = 32, relativeColumn = 32}
+local MIN_HEIGHT, MAX_HEIGHT = 340, 10000
+
+-- Keeps the window between the narrowest usable layout and the width its content needs.
+local windowLimits = {}
+local function setWindowWidthLimits(minWidth, maxWidth)
+    minWidth, maxWidth = math.floor(minWidth), math.floor(math.max(minWidth, maxWidth))
+    if windowLimits[1] == minWidth and windowLimits[2] == maxWidth then return end
+    windowLimits[1], windowLimits[2] = minWidth, maxWidth
+    ac.setWindowSizeConstraints("main", vec2(minWidth, MIN_HEIGHT), vec2(maxWidth, MAX_HEIGHT))
+end
 local RUN_WIDTH = 260
 local RUN_ROW_H = 22
 local COLOR_CURRENT = rgbm(1, 0.8, 0, 1)
@@ -40,11 +58,12 @@ end
 
 local function runView()
     local pass = state.currentPassInfo()
+    local preview = state.running.previewDriver
     ui.setNextTextBold()
-    ui.textColored("Replaying Perspectives", COLOR_CURRENT)
+    ui.textColored(preview and ("Previewing Driver " .. preview) or "Replaying Perspectives", COLOR_CURRENT)
 
     for i, d in ipairs(state.init.selectedDrivers) do
-        runDriverRow(i, d, pass)
+        if not preview or preview == i then runDriverRow(i, d, pass) end
     end
 
     ui.dummy(vec2(0, 4))
@@ -135,12 +154,27 @@ local function timeRangeView(index)
     ui.popID()
 end
 
+-- Plays just this driver's perspective (both cameras, its own start to end), as it would
+-- be recorded.
+local function previewButton(index)
+    ui.pushID("preview" .. tostring(index))
+    if ui.iconButton(ui.Icons.Play) then
+        state.startReplayJob(index)
+    end
+    if ui.itemHovered() then
+        ui.setTooltip("Preview this driver's perspective")
+    end
+    ui.popID()
+end
+
 local function currentView(sim)
     if state.settings.uiMode == "detailed" then
     ui.setNextTextBold()
         ui.textWrapped("Use the in-game replay controls to select Driver 1")
     end
-    ui.textWrapped(ac.getDriverName(sim.focusedCar))
+    ui.textAligned(ac.getDriverName(sim.focusedCar), vec2(0, 0.5), vec2(200, 22), true)
+    ui.sameLine()
+    previewButton(1)
     timeRangeView(1)
 end
 
@@ -150,7 +184,9 @@ local function perspectiveView()
         ui.setNextTextBold()
         ui.textWrapped("Driver " .. tostring(i))
         -- Drivers are picked with the replay controls or the leaderboard, so this is a label.
-        ui.textAligned(ac.getDriverName(d.carIndex), vec2(0, 0.5), vec2(200, 22), true)
+        ui.textAligned(ac.getDriverName(d.carIndex), vec2(0, 0.5), vec2(170, 22), true)
+        ui.sameLine()
+        previewButton(i)
         ui.pushID("trash" .. tostring(i))
         ui.sameLine()
         local removed = ui.iconButton(ui.Icons.Trash)
@@ -253,10 +289,36 @@ local function configView()
     state.syncDriver1()
     local height = ui.availableSpace().y
 
-    ui.childWindow("leaderboardColumn", vec2(leaderboard.WIDTH, height), true, function()
-        leaderboard.render(sim)
-    end)
-    ui.sameLine()
+    -- Timeline | Relative | report. Timeline and Relative are each as wide as their longest row
+    -- needs and the report column is REPORT_WIDTH. The window can't be made wider than that,
+    -- so there's no empty space. If it's narrower, the side columns shrink in proportion, and
+    -- only then does text get shortened.
+    local timelineNeed = math.max(SIDE_MIN_WIDTH, timeline.requiredWidth(sim) + sideOverhead.timelineColumn + TEXT_SLACK)
+    local relativeNeed = math.max(SIDE_MIN_WIDTH, leaderboard.requiredWidth(sim) + sideOverhead.relativeColumn + TEXT_SLACK)
+    local windowPadding = ui.windowWidth() - ui.availableSpaceX()
+    local fixed = REPORT_WIDTH + 2 * COLUMN_GAP + windowPadding
+    setWindowWidthLimits(2 * SIDE_MIN_WIDTH + fixed, timelineNeed + relativeNeed + fixed)
+
+    local available = ui.availableSpaceX() - REPORT_WIDTH - 2 * COLUMN_GAP
+    local scale = math.min(1, available / (timelineNeed + relativeNeed))
+    local timelineWidth = math.max(SIDE_MIN_WIDTH, math.floor(timelineNeed * scale))
+    local relativeWidth = math.max(SIDE_MIN_WIDTH, math.floor(relativeNeed * scale))
+
+    local function sideColumn(id, title, width, content)
+        ui.childWindow(id, vec2(width, height), true, function()
+            -- Padding, border and scrollbar as CSP actually draws them in this column, used
+            -- for next frame's width.
+            sideOverhead[id] = width - ui.availableSpaceX()
+            ui.pushFont(ui.Font.Title)
+            ui.text(title)
+            ui.popFont()
+            ui.dummy(vec2(0, 4))
+            content()
+        end)
+        ui.sameLine()
+    end
+    sideColumn("timelineColumn", "Timeline", timelineWidth, function() timeline.render(sim) end)
+    sideColumn("relativeColumn", "Relative", relativeWidth, function() leaderboard.render(sim) end)
     ui.childWindow("reportColumn", vec2(ui.availableSpaceX(), height), false, function()
         if state.settings.uiMode == "detailed" then
             instructionsView()
@@ -267,8 +329,54 @@ local function configView()
     end)
 end
 
+-- While capturing or previewing, the window shrinks to the run overlay's width, keeping its
+-- right edge where it was; afterwards it goes back to its old position and size.
+local savedWindow -- {position, size} while shrunk
+local wasExecuting = false
+
+local function findAppWindow()
+    for _, w in ipairs(ac.getAppWindows()) do
+        if w.title == "LFM Auto Report" or w.name:find("LFMAutoReport", 1, true) then
+            local accessor = ac.accessAppWindow(w.name)
+            if accessor and accessor:valid() then return accessor end
+        end
+    end
+    return nil
+end
+
+local function shrinkWindow()
+    local accessor = findAppWindow()
+    if not accessor then return end
+    local position, size = accessor:position(), accessor:size()
+    local width = math.ceil(RUN_WIDTH + ui.windowWidth() - ui.availableSpaceX())
+    if width >= size.x then return end
+    savedWindow = {position = position:clone(), size = size:clone()}
+    ac.setWindowSizeConstraints("main", vec2(width, MIN_HEIGHT), vec2(width, MAX_HEIGHT))
+    windowLimits = {}
+    accessor:resize(vec2(width, size.y))
+    accessor:move(vec2(position.x + size.x - width, position.y))
+end
+
+local function restoreWindow()
+    if not savedWindow then return end
+    local saved = savedWindow
+    savedWindow = nil
+    -- Loose limits so the old size isn't clamped; configView sets the real ones next frame.
+    ac.setWindowSizeConstraints("main", vec2(0, MIN_HEIGHT), vec2(100000, MAX_HEIGHT))
+    windowLimits = {}
+    local accessor = findAppWindow()
+    if not accessor then return end
+    accessor:resize(saved.size)
+    accessor:move(saved.position)
+end
+
 function VIEW.render()
-    if state.running.isExecuting then
+    local executing = state.running.isExecuting
+    if executing ~= wasExecuting then
+        wasExecuting = executing
+        if executing then shrinkWindow() else restoreWindow() end
+    end
+    if executing then
         ac.setWindowBackground('main', rgbm(0,0,0,0))
         runView()
     else

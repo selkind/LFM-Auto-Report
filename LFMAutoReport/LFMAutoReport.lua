@@ -5,6 +5,7 @@ local state = require("state")
 state.loadSettings()
 local view = require("view")
 local utils = require("utils")
+local timeline = require("timeline")
 
 -- Right after a seek the replay can still report the previous frame for a moment,
 -- so a pass doesn't check its end time until it has run this long.
@@ -27,7 +28,11 @@ local function nextPass()
 end
 
 function script.update(dt)
-    if not state.running.isExecuting then return end
+    if not state.running.isExecuting then
+        -- The replay file scan runs a few milliseconds per frame, only while not recording.
+        timeline.update()
+        return
+    end
 
     if state.running.currentPass == 0 then
         nextPass()
