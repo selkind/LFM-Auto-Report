@@ -1,15 +1,39 @@
+local utils = require("utils")
+
+-- Smallest allowed gap between a driver's start and end, and the +/- step, in seconds.
+local MIN_GAP_SEC = 1
+local STEP_SEC = 1
+
+local function newCameras()
+    return {
+        {mode = ac.CameraMode.Drivable, drivable = ac.DrivableCamera.Chase2},
+        {mode = ac.CameraMode.Cockpit, drivable = nil},
+    }
+end
+
+local function newDriver(carIndex, startSec, endSec)
+    return {
+        carIndex = carIndex,
+        startSec = startSec, -- replay time in seconds
+        endSec = endSec,     -- replay time in seconds
+        cameras = newCameras(), -- each camera is one capture pass over startSec..endSec
+    }
+end
+
 local STATE = {
+    STEP_SEC = STEP_SEC,
     init = {
         driverNamesShownBeforeTrigger = false,
-        reportStartSec = 0,
+        -- Replay frame the user was on when capture started; restored afterwards.
+        returnFrame = 0,
+        -- selectedDrivers[1] is Driver 1, the focused car. Its start follows the replay
+        -- until locked; the others keep the times they were given when added.
         selectedDrivers = {
-            {ac.getSim().focusedCar, {ac.CameraMode.Drivable, ac.DrivableCamera.Chase2}},
-            {ac.getSim().focusedCar, {ac.CameraMode.Cockpit, nil}},
-            {1, {ac.CameraMode.Drivable, ac.DrivableCamera.Chase2}},
-            {1, {ac.CameraMode.Cockpit, nil}},
+            newDriver(ac.getSim().focusedCar, 0, 7),
         },
+        driver1StartLocked = false,
+        -- Driver 1's length (end - start) while its start is unlocked.
         incidentDurationSec = 7,
-        reportDurationSec = 0,
         showDriverNames = true,
         originalCam = ac.CameraMode.Cockpit,
         originalDrivableCam = ac.DrivableCamera.Chase2,
@@ -22,6 +46,8 @@ local STATE = {
         isExecuting = false,
         runTimer = 0,
         currentPass = 0,
+        -- Built by startReplayJob: one entry per driver per camera.
+        passes = {},
     }
 }
 
@@ -31,49 +57,142 @@ function STATE.loadSettings()
     STATE.init.incidentDurationSec = STATE.settings.settingsini:get("JOB_SETTINGS", "DEFAULT_DURATION_SECONDS", 7)
 end
 
+------------------------------------------------------------------------------
+-- Start/end times
+------------------------------------------------------------------------------
+
+local function isValidRange(startSec, endSec)
+    local maxSec = utils.replayMaxSec()
+    if startSec < 0 then return false end
+    if maxSec and endSec > maxSec then return false end
+    return endSec - startSec >= MIN_GAP_SEC
+end
+
+-- Driver 1 follows the focused car, and its start follows the replay unless locked.
+function STATE.syncDriver1()
+    local d1 = STATE.init.selectedDrivers[1]
+    d1.carIndex = ac.getSim().focusedCar
+    if STATE.init.driver1StartLocked then return end
+
+    local startSec = utils.replayNowSec()
+    local endSec = startSec + STATE.init.incidentDurationSec
+    local maxSec = utils.replayMaxSec()
+    if maxSec and endSec > maxSec then
+        endSec = maxSec
+        startSec = math.min(startSec, math.max(0, endSec - MIN_GAP_SEC))
+    end
+    d1.startSec, d1.endSec = startSec, endSec
+end
+
+function STATE.setDriver1Locked(locked)
+    if STATE.init.driver1StartLocked == locked then return end
+    STATE.init.driver1StartLocked = locked
+    if not locked then
+        -- Keep Driver 1's current length when it goes back to following the replay.
+        local d1 = STATE.init.selectedDrivers[1]
+        STATE.init.incidentDurationSec = d1.endSec - d1.startSec
+    end
+end
+
+function STATE.adjustStart(index, deltaSec)
+    local d = STATE.init.selectedDrivers[index]
+    if index == 1 then STATE.setDriver1Locked(true) end
+    local startSec = d.startSec + deltaSec
+    if isValidRange(startSec, d.endSec) then
+        d.startSec = startSec
+    end
+end
+
+function STATE.adjustEnd(index, deltaSec)
+    local d = STATE.init.selectedDrivers[index]
+    local endSec = d.endSec + deltaSec
+    if not isValidRange(d.startSec, endSec) then return end
+    if index == 1 and not STATE.init.driver1StartLocked then
+        -- Unlocked: End sets the length, which syncDriver1 keeps as Start moves.
+        STATE.init.incidentDurationSec = endSec - d.startSec
+    end
+    d.endSec = endSec
+end
+
+------------------------------------------------------------------------------
+-- Drivers
+------------------------------------------------------------------------------
+
+-- New drivers copy Driver 1's times once; later changes to Driver 1 don't carry over.
+function STATE.addDriver(carIndex)
+    local d1 = STATE.init.selectedDrivers[1]
+    table.insert(STATE.init.selectedDrivers, newDriver(carIndex, d1.startSec, d1.endSec))
+end
+
+function STATE.removeDriver(index)
+    if index > 1 then
+        table.remove(STATE.init.selectedDrivers, index)
+    end
+end
+
+------------------------------------------------------------------------------
+-- Capture
+------------------------------------------------------------------------------
+
 function STATE.emergencyAbort(reason)
     ac.log("Job Cancelled: " .. (reason or "User Requested"))
     STATE.cleanup()
 end
 
-function STATE.initializeCapturePass()
-    local carIndex = STATE.init.selectedDrivers[STATE.running.currentPass][1]
-    local cams = STATE.init.selectedDrivers[STATE.running.currentPass][2]
+function STATE.currentPassInfo()
+    return STATE.running.passes[STATE.running.currentPass]
+end
 
+function STATE.initializeCapturePass()
+    local pass = STATE.currentPassInfo()
     local sim = ac.getSim()
 
     if STATE.init.showDriverNames and not sim.driverNamesShown then
         ac.trySimKeyPressCommand("Driver Names", false)
     end
 
-    ac.setReplayPosition(STATE.init.reportStartSec, 0)
-    ac.focusCar(carIndex)
-    ac.setCurrentCamera(cams[1])
-    if cams[1] == ac.CameraMode.Drivable then
-        ac.setCurrentDrivableCamera(cams[2])
+    ac.setReplayPosition(utils.secToFrame(pass.startSec), 0)
+    ac.focusCar(pass.carIndex)
+    ac.setCurrentCamera(pass.camera.mode)
+    if pass.camera.mode == ac.CameraMode.Drivable then
+        ac.setCurrentDrivableCamera(pass.camera.drivable)
     end
 
     STATE.running.isExecuting = true
     STATE.running.runTimer = 0
 end
 
+local function buildPasses()
+    local passes = {}
+    for _, d in ipairs(STATE.init.selectedDrivers) do
+        for _, cam in ipairs(d.cameras) do
+            table.insert(passes, {
+                carIndex = d.carIndex,
+                camera = cam,
+                startSec = d.startSec,
+                endSec = d.endSec,
+            })
+        end
+    end
+    return passes
+end
+
 function STATE.startReplayJob()
     if STATE.running.isExecuting then return end
-    
+
+    STATE.syncDriver1()
     local sim = ac.getSim()
-    STATE.init.reportStartSec = sim.replayCurrentFrame
+    STATE.init.returnFrame = sim.replayCurrentFrame
 
     STATE.init.driverNamesShownBeforeTrigger = sim.driverNamesShown
     if sim.driverNamesShown ~= STATE.init.showDriverNames then
         ac.trySimKeyPressCommand("Driver Names")
     end
-    
-    STATE.init.selectedDrivers[1][1] = sim.focusedCar
-    STATE.init.selectedDrivers[2][1] = sim.focusedCar
+
     STATE.init.originalCam = sim.cameraMode
     STATE.init.originalDrivableCam = sim.driveableCameraMode
-    
-    STATE.init.reportDurationSec = #STATE.init.selectedDrivers * STATE.init.incidentDurationSec
+
+    STATE.running.passes = buildPasses()
 
     if sim.replayPlaybackRate < 1 then
         ac.trySimKeyPressCommand("Pause Replay")
@@ -92,17 +211,17 @@ function STATE.cleanup()
         ac.trySimKeyPressCommand("Pause Replay")
     end
 
-    ac.focusCar(STATE.init.selectedDrivers[1][1])
+    ac.focusCar(STATE.init.selectedDrivers[1].carIndex)
     ac.setCurrentCamera(STATE.init.originalCam)
     if STATE.init.originalCam == ac.CameraMode.Drivable then
         ac.setCurrentDrivableCamera(STATE.init.originalDrivableCam)
     end
 
-    ac.setReplayPosition(STATE.init.reportStartSec, 0)
-    -- some of these might be redundant with startReplayJob
+    ac.setReplayPosition(STATE.init.returnFrame, 0)
     STATE.running.isExecuting = false
     STATE.running.runTimer = 0
     STATE.running.currentPass = 0
+    STATE.running.passes = {}
 end
 
 return STATE

@@ -216,6 +216,31 @@ function UTILS.generateClipFilename(reportingDriver, reportedDriver, reportLap, 
     return sanitizeFilename(string.format("%s_%s_%s_Lap_%d_%d_Sec_LFM_Report.mp4", ac.getTrackName(), reportingDriver, reportedDriver, reportLap, reportLapTime))
 end
 
+-- Replay time helpers. AC addresses the replay by frame index; the UI and state use seconds.
+function UTILS.frameToSec(frame)
+    return frame * ac.getSim().replayFrameMs / 1000
+end
+
+function UTILS.secToFrame(sec)
+    return math.floor(sec * 1000 / ac.getSim().replayFrameMs + 0.5)
+end
+
+function UTILS.replayNowSec()
+    return UTILS.frameToSec(ac.getSim().replayCurrentFrame)
+end
+
+-- Last valid replay time in seconds, or nil if the replay length is unknown.
+function UTILS.replayMaxSec()
+    local frames = ac.getSim().replayFrames
+    if not frames or frames <= 0 then return nil end
+    return UTILS.frameToSec(frames - 1)
+end
+
+function UTILS.formatTime(sec)
+    local whole = math.floor(sec)
+    return string.format("%d:%02d", math.floor(whole / 60), whole % 60)
+end
+
 function UTILS.dumpRef(ref, label)
   ac.log(string.format('--- %s: %d element(s) ---', label or 'ref', ref:size()))
   local children = ref:getChildren()

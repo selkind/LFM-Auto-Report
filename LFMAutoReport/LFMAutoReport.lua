@@ -4,35 +4,46 @@
 local state = require("state")
 state.loadSettings()
 local view = require("view")
+local utils = require("utils")
+
+-- Right after a seek the replay can still report the previous frame for a moment,
+-- so a pass doesn't check its end time until it has run this long.
+local SEEK_SETTLE_SEC = 0.25
+-- Hard timeout per pass: its length plus this buffer.
+local PASS_TIMEOUT_BUFFER_SEC = 5.0
 
 function windowMain()
     view.render()
 end
 
+local function nextPass()
+    state.running.currentPass = state.running.currentPass + 1
+    if state.running.currentPass > #state.running.passes then
+        ac.log("All replay passes completed.")
+        state.cleanup()
+        return
+    end
+    state.initializeCapturePass()
+end
+
 function script.update(dt)
     if not state.running.isExecuting then return end
-    
+
+    if state.running.currentPass == 0 then
+        nextPass()
+        return
+    end
+
     state.running.runTimer = state.running.runTimer + dt
-    
-    -- Safeguard 2: Hard Timeout (if stateTimer exceeds window + 5s buffer, abort)
-    if state.running.runTimer > (state.init.reportDurationSec + 5.0) then
+    local pass = state.currentPassInfo()
+
+    -- Safeguard: if the replay stalls (paused, seek failed), abort instead of hanging.
+    if state.running.runTimer > (pass.endSec - pass.startSec) + PASS_TIMEOUT_BUFFER_SEC then
         state.emergencyAbort("Recording pass timed out")
         return
     end
 
-    if state.running.currentPass == 0 then
-        state.running.currentPass = state.running.currentPass + 1
-        state.initializeCapturePass()
-    end
-    -- Check if current clip pass complete
-    if state.running.runTimer >= state.init.incidentDurationSec then
-        state.running.currentPass = state.running.currentPass + 1
-        if state.running.currentPass > #state.init.selectedDrivers then
-            ac.log("All replay passes completed.")
-            state.cleanup()
-            return
-        else
-            state.initializeCapturePass()
-        end
+    if state.running.runTimer >= SEEK_SETTLE_SEC and utils.replayNowSec() >= pass.endSec then
+        nextPass()
     end
 end

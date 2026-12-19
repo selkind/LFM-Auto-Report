@@ -5,7 +5,9 @@ local VIEW = {}
 
 local function runView()
         ui.setNextTextBold()
-        ui.textColored("Replaying Perspective: " .. ac.getDriverName(state.init.selectedDrivers[state.running.currentPass][1]), rgbm(1, 0.8, 0, 1))
+        local pass = state.currentPassInfo()
+        local name = pass and ac.getDriverName(pass.carIndex) or "..."
+        ui.textColored("Replaying Perspective: " .. name, rgbm(1, 0.8, 0, 1))
         local textWidth = ui.itemRectSize().x
         ui.pushStyleColor(ui.StyleColor.Button, rgbm(155, 0, 0, .5))
         ui.setNextTextBold()
@@ -22,9 +24,9 @@ local function instructionsView()
     ui.popFont()
     if isOpen then
         ui.textWrapped("1. Select your car using the in-game replay controls")
-        ui.textWrapped("2. Navigate to the start of the incident")
+        ui.textWrapped("2. Navigate to the start of the incident, then lock Driver 1's start time")
         ui.textWrapped("3. Add or remove driver perspectives")
-        ui.textWrapped("4. Set the amount of time to record each perspective")
+        ui.textWrapped("4. Adjust each driver's start and end times")
         ui.textWrapped("5. Begin recording your screen using your screen capture software")
         ui.textWrapped('6. Click the "Start Replay Capture" button to trigger the replay')
         ui.textWrapped('7. Wait for all perspectives to play')
@@ -50,85 +52,99 @@ local function instructionsView()
     end
 end
 
+-- One row: [-] [timestamp] [+] Label. onStep(delta) is called with -STEP_SEC or +STEP_SEC.
+local function timeWidget(id, label, sec, onStep)
+    ui.pushID(id)
+    if ui.iconButton(ui.Icons.Minus) then
+        onStep(-state.STEP_SEC)
+    end
+    ui.sameLine()
+    ui.pushItemWidth(60)
+    ui.inputText("##time", utils.formatTime(sec), ui.InputTextFlags.ReadOnly)
+    ui.popItemWidth()
+    ui.sameLine()
+    if ui.iconButton(ui.Icons.Plus) then
+        onStep(state.STEP_SEC)
+    end
+    ui.sameLine()
+    ui.setNextTextBold()
+    ui.text(label)
+    ui.popID()
+end
+
+local function timeRangeView(index)
+    local d = state.init.selectedDrivers[index]
+    ui.pushID("range" .. tostring(index))
+
+    timeWidget("start", "Start", d.startSec, function(delta) state.adjustStart(index, delta) end)
+    if index == 1 then
+        local locked = state.init.driver1StartLocked
+        ui.sameLine()
+        if ui.iconButton(locked and ui.Icons.Padlock or ui.Icons.PadlockUnlocked) then
+            state.setDriver1Locked(not locked)
+        end
+        if ui.itemHovered() then
+            ui.setTooltip(locked and "Start is locked. Click to follow the replay time again"
+                or "Start follows the replay time. Click to lock it")
+        end
+    end
+
+    timeWidget("end", "End", d.endSec, function(delta) state.adjustEnd(index, delta) end)
+    ui.sameLine()
+    ui.textColored(string.format("(%ds)", math.floor(d.endSec - d.startSec + 0.5)), rgbm(1, 1, 1, 0.6))
+
+    ui.popID()
+end
+
 local function currentView(sim)
     if state.settings.uiMode == "detailed" then
     ui.setNextTextBold()
         ui.textWrapped("Use the in-game replay controls to select Driver 1")
     end
     ui.textWrapped(ac.getDriverName(sim.focusedCar))
+    timeRangeView(1)
 end
 
 local function addDriverView(n, sim)
-    if n ~= #state.init.selectedDrivers or #state.init.selectedDrivers / 2 == sim.carsCount then return end
+    local count = #state.init.selectedDrivers
+    if n ~= count or count >= sim.carsCount then return end
     if state.settings.uiMode == "detailed" then
         ui.setNextTextBold()
         ui.textWrapped("Add Driver")
     end
     ui.pushID("plus" .. tostring(n))
     if ui.iconButton(ui.Icons.Plus, vec2(230, 25)) then
-        table.insert(state.init.selectedDrivers, {n/2, {ac.CameraMode.Drivable, ac.DrivableCamera.Chase2}})
-        table.insert(state.init.selectedDrivers, {n/2, {ac.CameraMode.Cockpit, nil}})
+        state.addDriver(math.min(count, sim.carsCount - 1))
     end
     ui.popID()
 end
 
 local function perspectiveView(sim)
-    for i = 4, #state.init.selectedDrivers, 2 do
+    for i = 2, #state.init.selectedDrivers do
+        local d = state.init.selectedDrivers[i]
         ui.setNextTextBold()
-        ui.textWrapped("Driver " .. tostring(i/2))
+        ui.textWrapped("Driver " .. tostring(i))
         ui.pushItemWidth(200)
-        if ui.beginCombo("##DriverSelect"..tostring(i), ac.getDriverName(state.init.selectedDrivers[i][1])) then
+        if ui.beginCombo("##DriverSelect"..tostring(i), ac.getDriverName(d.carIndex)) then
             for j = 0, sim.carsCount - 1 do
-                local driverName = ac.getDriverName(j)
-                local isSelected = (j == state.init.selectedDrivers[i][1])
-
-                if ui.selectable(driverName, isSelected) then
-                    state.init.selectedDrivers[i][1] = j
-                    state.init.selectedDrivers[i-1][1] = j
+                if ui.selectable(ac.getDriverName(j), j == d.carIndex) then
+                    d.carIndex = j
                 end
             end
             ui.endCombo()
-            ui.popItemWidth()
         end
+        ui.popItemWidth()
         ui.pushID("trash" .. tostring(i))
         ui.sameLine()
-        if ui.iconButton(ui.Icons.Trash) then
-            table.remove(state.init.selectedDrivers, i)
-            table.remove(state.init.selectedDrivers, i - 1)
-            ui.popID()
+        local removed = ui.iconButton(ui.Icons.Trash)
+        ui.popID()
+        if removed then
+            state.removeDriver(i)
             break
         end
+        timeRangeView(i)
         addDriverView(i, sim)
     end
-end
-
-local function durationView()
-    ui.setNextTextBold()
-    ui.textWrapped("Record each perspective for:")
-
-    ui.pushID("minusDuration")
-    if ui.iconButton(ui.Icons.Minus) then
-        if state.init.incidentDurationSec > 1 then
-            state.init.incidentDurationSec = state.init.incidentDurationSec - 1
-        end
-    end
-    ui.popID()
-    ui.sameLine()
-    ui.pushItemWidth(25)
-    local newDuration, durationChanged = ui.inputText("##Duration Select", tostring(state.init.incidentDurationSec))
-    if durationChanged and tonumber(newDuration) then
-        state.init.incidentDurationSec = tonumber(newDuration)
-    end
-    ui.popItemWidth()
-    ui.sameLine()
-    ui.pushID("plusDuration")
-    if ui.iconButton(ui.Icons.Plus) then
-        state.init.incidentDurationSec = state.init.incidentDurationSec + 1
-    end
-    ui.popID()
-    ui.sameLine()
-    ui.setNextTextBold()
-    ui.text("Seconds")
 end
 
 local function driverNamesView()
@@ -180,15 +196,11 @@ local function mainView(sim)
     ui.popFont()
     ui.dummy(vec2(0, 10))
     currentView(sim)
-    addDriverView(2, sim)
+    addDriverView(1, sim)
 
     ui.dummy(vec2(0, 10))
 
     perspectiveView(sim)
-
-    ui.dummy(vec2(0, 10))
-
-    durationView()
 
     ui.dummy(vec2(0, 10))
 
@@ -223,6 +235,7 @@ end
 
 local function configView()
     local sim = ac.getSim()
+    state.syncDriver1()
     if state.settings.uiMode == "detailed" then
         instructionsView()
     end
