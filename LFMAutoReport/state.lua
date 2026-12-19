@@ -124,6 +124,27 @@ function STATE.addDriver(carIndex)
     table.insert(STATE.init.selectedDrivers, newDriver(carIndex, d1.startSec, d1.endSec))
 end
 
+-- Index of the car in selectedDrivers (1 = Driver 1), or nil if it isn't selected.
+function STATE.findDriverIndex(carIndex)
+    for i, d in ipairs(STATE.init.selectedDrivers) do
+        if d.carIndex == carIndex then return i end
+    end
+    return nil
+end
+
+-- Like findDriverIndex but skips Driver 1, so a car that is both Driver 1 and an
+-- added driver still finds its removable entry.
+function STATE.findAddedDriverIndex(carIndex)
+    for i = 2, #STATE.init.selectedDrivers do
+        if STATE.init.selectedDrivers[i].carIndex == carIndex then return i end
+    end
+    return nil
+end
+
+function STATE.isDriverSelected(carIndex)
+    return STATE.findDriverIndex(carIndex) ~= nil
+end
+
 function STATE.removeDriver(index)
     if index > 1 then
         table.remove(STATE.init.selectedDrivers, index)
@@ -164,9 +185,10 @@ end
 
 local function buildPasses()
     local passes = {}
-    for _, d in ipairs(STATE.init.selectedDrivers) do
+    for driverIndex, d in ipairs(STATE.init.selectedDrivers) do
         for _, cam in ipairs(d.cameras) do
             table.insert(passes, {
+                driverIndex = driverIndex,
                 carIndex = d.carIndex,
                 camera = cam,
                 startSec = d.startSec,

@@ -1,20 +1,59 @@
 local state = require("state")
 local utils = require("utils")
+local leaderboard = require("leaderboard")
 
 local VIEW = {}
 
+local RUN_WIDTH = 260
+local RUN_ROW_H = 22
+local COLOR_CURRENT = rgbm(1, 0.8, 0, 1)
+
+-- One row per selected driver; the driver being recorded gets a gold border and its camera.
+local function runDriverRow(index, d, pass)
+    local start = ui.getCursor()
+    local rowEnd = start + vec2(RUN_WIDTH, RUN_ROW_H)
+    local isCurrent = pass and pass.driverIndex == index
+
+    -- The window background is transparent while recording, so rows get their own backdrop.
+    ui.drawRectFilled(start, rowEnd, rgbm(0, 0, 0, 0.5), 3)
+    if isCurrent then
+        ui.drawRect(start, rowEnd, COLOR_CURRENT, 3, nil, 2)
+    end
+
+    local right = string.format("%s-%s", utils.formatTime(d.startSec), utils.formatTime(d.endSec))
+    if isCurrent then
+        local camera = pass.camera.mode == ac.CameraMode.Cockpit and "Cockpit" or "Chase"
+        right = camera .. "  " .. right
+    end
+
+    ui.setCursor(start + vec2(6, 0))
+    if isCurrent then ui.setNextTextBold() end
+    ui.textAligned(index .. ". " .. ac.getDriverName(d.carIndex), vec2(0, 0.5), vec2(RUN_WIDTH - 130, RUN_ROW_H), true)
+    ui.setCursor(start + vec2(RUN_WIDTH - 124, 0))
+    ui.pushStyleColor(ui.StyleColor.Text, isCurrent and COLOR_CURRENT or rgbm(1, 1, 1, 0.6))
+    ui.textAligned(right, vec2(1, 0.5), vec2(118, RUN_ROW_H))
+    ui.popStyleColor()
+
+    ui.setCursor(start)
+    ui.dummy(vec2(RUN_WIDTH, RUN_ROW_H))
+end
+
 local function runView()
-        ui.setNextTextBold()
-        local pass = state.currentPassInfo()
-        local name = pass and ac.getDriverName(pass.carIndex) or "..."
-        ui.textColored("Replaying Perspective: " .. name, rgbm(1, 0.8, 0, 1))
-        local textWidth = ui.itemRectSize().x
-        ui.pushStyleColor(ui.StyleColor.Button, rgbm(155, 0, 0, .5))
-        ui.setNextTextBold()
-        if ui.button("Cancel", vec2(textWidth, 30)) then
-            state.emergencyAbort("Cancelled")
-        end
-        ui.popStyleColor(1)
+    local pass = state.currentPassInfo()
+    ui.setNextTextBold()
+    ui.textColored("Replaying Perspectives", COLOR_CURRENT)
+
+    for i, d in ipairs(state.init.selectedDrivers) do
+        runDriverRow(i, d, pass)
+    end
+
+    ui.dummy(vec2(0, 4))
+    ui.pushStyleColor(ui.StyleColor.Button, rgbm(155, 0, 0, .5))
+    ui.setNextTextBold()
+    if ui.button("Cancel", vec2(RUN_WIDTH, 30)) then
+        state.emergencyAbort("Cancelled")
+    end
+    ui.popStyleColor(1)
 end
 
 local function instructionsView()
@@ -25,7 +64,7 @@ local function instructionsView()
     if isOpen then
         ui.textWrapped("1. Select your car using the in-game replay controls")
         ui.textWrapped("2. Navigate to the start of the incident, then lock Driver 1's start time")
-        ui.textWrapped("3. Add or remove driver perspectives")
+        ui.textWrapped("3. Add or remove drivers with the +/- buttons in the Relative column")
         ui.textWrapped("4. Adjust each driver's start and end times")
         ui.textWrapped("5. Begin recording your screen using your screen capture software")
         ui.textWrapped('6. Click the "Start Replay Capture" button to trigger the replay')
@@ -105,35 +144,13 @@ local function currentView(sim)
     timeRangeView(1)
 end
 
-local function addDriverView(n, sim)
-    local count = #state.init.selectedDrivers
-    if n ~= count or count >= sim.carsCount then return end
-    if state.settings.uiMode == "detailed" then
-        ui.setNextTextBold()
-        ui.textWrapped("Add Driver")
-    end
-    ui.pushID("plus" .. tostring(n))
-    if ui.iconButton(ui.Icons.Plus, vec2(230, 25)) then
-        state.addDriver(math.min(count, sim.carsCount - 1))
-    end
-    ui.popID()
-end
-
-local function perspectiveView(sim)
+local function perspectiveView()
     for i = 2, #state.init.selectedDrivers do
         local d = state.init.selectedDrivers[i]
         ui.setNextTextBold()
         ui.textWrapped("Driver " .. tostring(i))
-        ui.pushItemWidth(200)
-        if ui.beginCombo("##DriverSelect"..tostring(i), ac.getDriverName(d.carIndex)) then
-            for j = 0, sim.carsCount - 1 do
-                if ui.selectable(ac.getDriverName(j), j == d.carIndex) then
-                    d.carIndex = j
-                end
-            end
-            ui.endCombo()
-        end
-        ui.popItemWidth()
+        -- Drivers are picked with the replay controls or the leaderboard, so this is a label.
+        ui.textAligned(ac.getDriverName(d.carIndex), vec2(0, 0.5), vec2(200, 22), true)
         ui.pushID("trash" .. tostring(i))
         ui.sameLine()
         local removed = ui.iconButton(ui.Icons.Trash)
@@ -143,7 +160,6 @@ local function perspectiveView(sim)
             break
         end
         timeRangeView(i)
-        addDriverView(i, sim)
     end
 end
 
@@ -196,11 +212,10 @@ local function mainView(sim)
     ui.popFont()
     ui.dummy(vec2(0, 10))
     currentView(sim)
-    addDriverView(1, sim)
 
     ui.dummy(vec2(0, 10))
 
-    perspectiveView(sim)
+    perspectiveView()
 
     ui.dummy(vec2(0, 10))
 
@@ -236,12 +251,20 @@ end
 local function configView()
     local sim = ac.getSim()
     state.syncDriver1()
-    if state.settings.uiMode == "detailed" then
-        instructionsView()
-    end
-    ui.dummy(vec2(0, 10))
-    mainView(sim)
-    uiModeView()
+    local height = ui.availableSpace().y
+
+    ui.childWindow("leaderboardColumn", vec2(leaderboard.WIDTH, height), true, function()
+        leaderboard.render(sim)
+    end)
+    ui.sameLine()
+    ui.childWindow("reportColumn", vec2(ui.availableSpaceX(), height), false, function()
+        if state.settings.uiMode == "detailed" then
+            instructionsView()
+        end
+        ui.dummy(vec2(0, 10))
+        mainView(sim)
+        uiModeView()
+    end)
 end
 
 function VIEW.render()

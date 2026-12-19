@@ -1,0 +1,133 @@
+-- Relative leaderboard: every connected car, ordered by track position around the
+-- current perspective (cars ahead on track above it, cars behind below it).
+local state = require("state")
+
+local LEADERBOARD = {
+    WIDTH = 290,
+}
+
+local ROW_H = 22
+local POS_W = 32
+local DELTA_W = 44
+local BUTTON_W = 22
+
+local COLOR_ROW = rgbm(1, 1, 1, 0.04)
+local COLOR_SELECTED = rgbm(0, 0.6, 1, 0.3)    -- car already in the perspective view
+local COLOR_FOCUSED = rgbm(1, 0.8, 0, 1)       -- current perspective border
+local COLOR_DIM = rgbm(1, 1, 1, 0.6)
+
+-- Seconds for one lap of the focused car, used to turn track distance into time.
+local function referenceLapSec(sim, focused)
+    if focused.bestLapTimeMs > 0 then return focused.bestLapTimeMs / 1000 end
+    if focused.previousLapTimeMs > 0 then return focused.previousLapTimeMs / 1000 end
+    if focused.estimatedLapTimeMs > 0 then return focused.estimatedLapTimeMs / 1000 end
+    -- No lap yet (start of the race): estimate from current speed.
+    return sim.trackLengthM / math.max(focused.speedMs, 10)
+end
+
+-- On-track gap rather than ac.getGapBetweenCars, which uses total race distance
+-- (lapped cars show huge gaps) and compares best laps outside races.
+local function computeRows(sim)
+    local focusedIndex = sim.focusedCar
+    local focused = ac.getCar(focusedIndex)
+    if not focused then return {} end
+    local lapSec = referenceLapSec(sim, focused)
+
+    local rows = {}
+    for i = 0, sim.carsCount - 1 do
+        local car = ac.getCar(i)
+        if car and car.isConnected then
+            -- Fraction of a lap this car is ahead (+) or behind (-), wrapped to [-0.5, 0.5).
+            local rel = car.splinePosition - focused.splinePosition
+            if rel >= 0.5 then rel = rel - 1 elseif rel < -0.5 then rel = rel + 1 end
+            table.insert(rows, {
+                carIndex = i,
+                rel = rel,
+                position = car.racePosition,
+                deltaSec = -rel * lapSec, -- ahead = minus
+                isFocused = i == focusedIndex,
+            })
+        end
+    end
+    table.sort(rows, function(a, b) return a.rel > b.rel end)
+    return rows
+end
+
+local function rowView(row, width)
+    local start = ui.getCursor()
+    local rowEnd = start + vec2(width, ROW_H)
+    local selected = state.isDriverSelected(row.carIndex)
+
+    ui.drawRectFilled(start, rowEnd, selected and COLOR_SELECTED or COLOR_ROW, 3)
+    if row.isFocused then
+        ui.drawRect(start, rowEnd, COLOR_FOCUSED, 3, nil, 2)
+    end
+
+    local nameW = width - POS_W - DELTA_W - BUTTON_W - 8
+
+    ui.setCursor(start + vec2(4, 0))
+    ui.setNextTextBold()
+    ui.textAligned(row.position > 0 and ("P" .. row.position) or "P-", vec2(0, 0.5), vec2(POS_W - 4, ROW_H))
+
+    -- Clicking the name jumps the replay camera to that car.
+    ui.setCursor(start + vec2(POS_W, 0))
+    ui.pushID("lbName" .. tostring(row.carIndex))
+    local clicked = ui.invisibleButton("##name", vec2(nameW, ROW_H))
+    local hovered = ui.itemHovered()
+    ui.popID()
+    if clicked then
+        ac.focusCar(row.carIndex)
+    end
+    if hovered then
+        ui.setMouseCursor(ui.MouseCursor.Hand)
+    end
+    ui.setCursor(start + vec2(POS_W, 0))
+    if hovered then ui.pushStyleColor(ui.StyleColor.Text, COLOR_FOCUSED) end
+    ui.textAligned(ac.getDriverName(row.carIndex), vec2(0, 0.5), vec2(nameW, ROW_H), true)
+    if hovered then ui.popStyleColor() end
+
+    if not row.isFocused then
+        ui.setCursor(start + vec2(POS_W + nameW, 0))
+        ui.pushStyleColor(ui.StyleColor.Text, COLOR_DIM)
+        ui.textAligned(string.format("%+.1f", row.deltaSec), vec2(1, 0.5), vec2(DELTA_W, ROW_H))
+        ui.popStyleColor()
+    end
+
+    -- - removes the car's added entry, + adds it. A car that is only Driver 1 (the
+    -- focused car) can't be removed, so its row has no button.
+    local addedIndex = state.findAddedDriverIndex(row.carIndex)
+    if addedIndex or not selected then
+        ui.setCursor(start + vec2(width - BUTTON_W, 2))
+        ui.pushID("lbToggle" .. tostring(row.carIndex))
+        local icon = addedIndex and ui.Icons.Minus or ui.Icons.Plus
+        if ui.iconButton(icon, vec2(BUTTON_W - 2, ROW_H - 4)) then
+            if addedIndex then
+                state.removeDriver(addedIndex)
+            else
+                state.addDriver(row.carIndex)
+            end
+        end
+        if ui.itemHovered() then
+            ui.setTooltip(addedIndex and "Remove from perspectives" or "Add to perspectives")
+        end
+        ui.popID()
+    end
+
+    -- Reserve the row's space so layout continues below it.
+    ui.setCursor(start)
+    ui.dummy(vec2(width, ROW_H))
+end
+
+function LEADERBOARD.render(sim)
+    ui.pushFont(ui.Font.Title)
+    ui.text("Relative")
+    ui.popFont()
+    ui.dummy(vec2(0, 4))
+
+    local width = ui.availableSpaceX()
+    for _, row in ipairs(computeRows(sim)) do
+        rowView(row, width)
+    end
+end
+
+return LEADERBOARD
