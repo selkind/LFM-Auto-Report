@@ -22,8 +22,73 @@ local function setWindowWidthLimits(minWidth, maxWidth)
     windowLimits[1], windowLimits[2] = minWidth, maxWidth
     ac.setWindowSizeConstraints("main", vec2(minWidth, MIN_HEIGHT), vec2(maxWidth, MAX_HEIGHT))
 end
+
+local function findAppWindow()
+    for _, w in ipairs(ac.getAppWindows()) do
+        if w.title == "LFM Auto Report" or w.name:find("LFMAutoReport", 1, true) then
+            local accessor = ac.accessAppWindow(w.name)
+            if accessor and accessor:valid() then return accessor end
+        end
+    end
+    return nil
+end
+
+-- Timeline sidebar. It collapses into a thin strip left of the Relative column after an event
+-- is clicked, unless pinned. The window keeps its right edge, so the sidebar folds to the right.
+local STRIP_W = 22
+local sidebar = {open = true, width = 0} -- width: as drawn last frame
+local COLOR_PINNED = rgbm(1, 0.8, 0, 1)
+local isSidebarPinned, setSidebarPinned = state.isTimelinePinned, state.setTimelinePinned
+
+-- delta: how much wider the window gets when opening (narrower when closing).
+local function setSidebarOpen(open, delta)
+    if sidebar.open == open then return end
+    sidebar.open = open
+    local accessor = findAppWindow()
+    if not accessor or delta <= 0 then return end
+    local position, size = accessor:position(), accessor:size()
+    -- Loose limits so the new size isn't clamped; configView sets the real ones next frame.
+    ac.setWindowSizeConstraints("main", vec2(0, MIN_HEIGHT), vec2(100000, MAX_HEIGHT))
+    windowLimits = {}
+    local dx = open and -delta or delta
+    local x = math.max(0, position.x + dx)
+    accessor:resize(vec2(size.x + (position.x - x), size.y))
+    accessor:move(vec2(x, position.y))
+end
+
+-- Pin and collapse buttons, right-aligned on the Timeline title row.
+local function sidebarHeader()
+    local pinned = isSidebarPinned()
+    local size = vec2(22, 22)
+    ui.sameLine(ui.getCursorX() + ui.availableSpaceX() - 2 * size.x - 4)
+    if ui.iconButton(ui.Icons.Pin, size, pinned and COLOR_PINNED or rgbm(1, 1, 1, 0.4)) then
+        setSidebarPinned(not pinned)
+    end
+    if ui.itemHovered() then
+        ui.setTooltip(pinned and "Pinned: stays open after clicking an event. Click to unpin"
+            or "Collapses after clicking an event. Click to pin it open")
+    end
+    ui.sameLine(0, 4)
+    if ui.iconButton(ui.Icons.ArrowRight, size) then
+        setSidebarOpen(false, sidebar.width - STRIP_W)
+    end
+    if ui.itemHovered() then ui.setTooltip("Collapse timeline") end
+end
+
+-- Collapsed sidebar: a full-height strip that opens it again.
+local function sidebarStrip(height, openDelta)
+    local start = ui.getCursor()
+    if ui.button("##expandTimeline", vec2(STRIP_W, height)) then
+        setSidebarOpen(true, openDelta)
+    end
+    if ui.itemHovered() then ui.setTooltip("Show timeline") end
+    local iconTop = math.floor(height / 2 - 6)
+    ui.drawIcon(ui.Icons.ArrowLeft, start + vec2(5, iconTop), start + vec2(17, iconTop + 12), rgbm(1, 1, 1, 0.8))
+    ui.sameLine()
+end
 local RUN_WIDTH = 260
 local RUN_ROW_H = 22
+local RUN_RELATIVE_SPAN = 4 -- cars shown ahead of and behind the viewed car while replaying
 local COLOR_CURRENT = rgbm(1, 0.8, 0, 1)
 
 -- One row per selected driver; the driver being recorded gets a gold border and its camera.
@@ -73,6 +138,11 @@ local function runView()
         state.emergencyAbort("Cancelled")
     end
     ui.popStyleColor(1)
+
+    ui.dummy(vec2(0, 8))
+    ui.setNextTextBold()
+    ui.textColored("Relative", COLOR_CURRENT)
+    leaderboard.renderCompact(ac.getSim(), RUN_WIDTH, RUN_RELATIVE_SPAN)
 end
 
 local function instructionsView()
@@ -156,9 +226,9 @@ end
 
 -- Plays just this driver's perspective (both cameras, its own start to end), as it would
 -- be recorded.
-local function previewButton(index)
+local function previewButton(index, size)
     ui.pushID("preview" .. tostring(index))
-    if ui.iconButton(ui.Icons.Play) then
+    if ui.iconButton(ui.Icons.Play, size) then
         state.startReplayJob(index)
     end
     if ui.itemHovered() then
@@ -178,24 +248,143 @@ local function currentView(sim)
     timeRangeView(1)
 end
 
-local function perspectiveView()
-    for i = 2, #state.init.selectedDrivers do
-        local d = state.init.selectedDrivers[i]
-        ui.setNextTextBold()
-        ui.textWrapped("Driver " .. tostring(i))
-        -- Drivers are picked with the replay controls or the leaderboard, so this is a label.
-        ui.textAligned(ac.getDriverName(d.carIndex), vec2(0, 0.5), vec2(170, 22), true)
-        ui.sameLine()
-        previewButton(i)
-        ui.pushID("trash" .. tostring(i))
-        ui.sameLine()
-        local removed = ui.iconButton(ui.Icons.Trash)
+-- Added drivers are cards, reordered with the up/down arrows in each card's bottom-right
+-- corner. Dragging a card by its background also works but is off for now: nothing shows
+-- it's possible until the drop line appears. Set CARD_DRAG to true to turn it back on.
+-- drag.from: index being dragged; drag.insert: the index it would take if dropped now
+-- (before the card at that index; #drivers + 1 = after the last).
+local CARD_DRAG = false
+local drag = nil
+local ARROW_SIZE = 20
+local CARD_PAD = 4
+local CARD_GAP = 6
+local COLOR_CARD = rgbm(1, 1, 1, 0.04)
+local COLOR_CARD_HOVER = rgbm(1, 1, 1, 0.08)
+local COLOR_CARD_DRAGGED = rgbm(0, 0.6, 1, 0.25)
+local cardHeights = {} -- index -> height measured last frame
+
+-- Up or down arrow. Dimmed and inactive when the card can't move that way.
+local function moveArrow(id, icon, enabled, tooltip)
+    ui.pushID(id)
+    local clicked = ui.iconButton(icon, vec2(ARROW_SIZE, ARROW_SIZE),
+        enabled and rgbm.colors.white or rgbm(1, 1, 1, 0.2))
+    ui.popID()
+    if enabled and ui.itemHovered() then ui.setTooltip(tooltip) end
+    return enabled and clicked
+end
+
+-- Draws one added driver's card. With CARD_DRAG, an invisible button covers the whole card
+-- first, so a click on its background starts a drag instead of moving the app window; the
+-- card's own buttons are drawn over it and still take their clicks. Returns its top-left
+-- and bottom-right corners, whether it was removed, whether its background is held, and
+-- -1/+1 when an arrow asked to move it up/down.
+local function perspectiveCard(i, width)
+    local d = state.init.selectedDrivers[i]
+    local count = #state.init.selectedDrivers
+    local start = ui.getCursor()
+    local height = cardHeights[i] or 80
+
+    local held, hovered = false, false
+    if CARD_DRAG then
+        ui.pushID("card" .. tostring(i))
+        ui.invisibleButton("##drag", vec2(width, height), ui.ButtonFlags.AllowItemOverlap)
+        ui.setItemAllowOverlap()
+        held, hovered = ui.itemActive(), ui.itemHovered()
         ui.popID()
+        if hovered and not drag and count > 2 then
+            ui.setMouseCursor(ui.MouseCursor.ResizeNS)
+            ui.setTooltip("Drag to change the recording order")
+        end
+    end
+    local color = (drag and drag.from == i) and COLOR_CARD_DRAGGED
+        or ((hovered and not drag) and COLOR_CARD_HOVER or COLOR_CARD)
+    ui.drawRectFilled(start, start + vec2(width, height), color, 4)
+
+    ui.setCursor(start)
+    ui.beginGroup()
+    ui.setCursor(start + vec2(CARD_PAD, CARD_PAD))
+    ui.setNextTextBold()
+    ui.text("Driver " .. tostring(i))
+    ui.setCursorX(start.x + CARD_PAD)
+    -- Preview and Trash sit in the same right-hand column as the up/down arrows below.
+    local buttonsX = start.x + width - CARD_PAD - 2 * ARROW_SIZE - 2
+    local buttonSize = vec2(ARROW_SIZE, ARROW_SIZE)
+    -- Drivers are picked with the replay controls or the leaderboard, so this is a label.
+    ui.textAligned(ac.getDriverName(d.carIndex), vec2(0, 0.5), vec2(buttonsX - start.x - CARD_PAD - 4, 22), true)
+    -- setCursorX, not sameLine(x): inside a group sameLine's x is relative to the group.
+    ui.sameLine()
+    ui.setCursorX(buttonsX)
+    previewButton(i, buttonSize)
+    ui.pushID("trash" .. tostring(i))
+    ui.sameLine(0, 2)
+    local removed = ui.iconButton(ui.Icons.Trash, buttonSize)
+    ui.popID()
+    if not removed then
+        ui.setCursorX(start.x + CARD_PAD)
+        ui.beginGroup()
+        timeRangeView(i)
+        ui.endGroup()
+    end
+    ui.endGroup()
+    -- The group's height already includes the top padding.
+    cardHeights[i] = ui.itemRectSize().y + CARD_PAD
+    local cardEnd = start + vec2(width, cardHeights[i])
+
+    local move = nil
+    if count > 2 and not removed then
+        ui.setCursor(cardEnd - vec2(CARD_PAD + 2 * ARROW_SIZE + 2, CARD_PAD + ARROW_SIZE))
+        if moveArrow("up" .. i, ui.Icons.ArrowUp, i > 2, "Record this driver earlier") then move = -1 end
+        ui.sameLine(0, 2)
+        if moveArrow("down" .. i, ui.Icons.ArrowDown, i < count, "Record this driver later") then move = 1 end
+    end
+    return start, cardEnd, removed, held, move
+end
+
+local function perspectiveView()
+    local drivers = state.init.selectedDrivers
+    local width = ui.availableSpaceX()
+    if drag and not drivers[drag.from] then drag = nil end
+
+    local cards = {}
+    local pendingMove -- {from, to}, applied after every card is drawn
+    for i = 2, #drivers do
+        local start, cardEnd, removed, held, move = perspectiveCard(i, width)
         if removed then
             state.removeDriver(i)
-            break
+            drag = nil
+            return
         end
-        timeRangeView(i)
+        if held and not drag and #drivers > 2 then
+            drag = {from = i, insert = i}
+        end
+        if move then pendingMove = {i, i + move} end
+        cards[i] = {start, cardEnd}
+        ui.setCursor(vec2(start.x, cardEnd.y + CARD_GAP))
+    end
+    if pendingMove then state.moveDriver(pendingMove[1], pendingMove[2]) end
+    if #drivers < 2 then return end
+
+    if drag then
+        -- Drop position: before a card when over its top half, after it when over its bottom half.
+        for i = 2, #drivers do
+            local start, cardEnd = cards[i][1], cards[i][2]
+            if ui.rectHovered(start, cardEnd, false) then
+                local mid = vec2(cardEnd.x, (start.y + cardEnd.y) / 2)
+                drag.insert = ui.rectHovered(start, mid, false) and i or i + 1
+            end
+        end
+        ui.setMouseCursor(ui.MouseCursor.ResizeNS)
+        -- Line where the card would land, unless that's where it already is.
+        if drag.insert ~= drag.from and drag.insert ~= drag.from + 1 then
+            local y = drag.insert <= #drivers and cards[drag.insert][1].y - CARD_GAP / 2
+                or cards[#drivers][2].y + CARD_GAP / 2
+            ui.drawLine(vec2(cards[2][1].x, y), vec2(cards[2][1].x + width, y), COLOR_CURRENT, 2)
+        end
+        if not ui.mouseDown() then
+            local to = drag.insert > drag.from and drag.insert - 1 or drag.insert
+            state.moveDriver(drag.from, to)
+            drag = nil
+        end
     end
 end
 
@@ -297,14 +486,22 @@ local function configView()
     local relativeNeed = math.max(SIDE_MIN_WIDTH, leaderboard.requiredWidth(sim) + sideOverhead.relativeColumn + TEXT_SLACK)
     local windowPadding = ui.windowWidth() - ui.availableSpaceX()
     local fixed = REPORT_WIDTH + 2 * COLUMN_GAP + windowPadding
-    setWindowWidthLimits(2 * SIDE_MIN_WIDTH + fixed, timelineNeed + relativeNeed + fixed)
+    -- Collapsed, the timeline's column is just the strip that opens it.
+    local timelineMin = sidebar.open and SIDE_MIN_WIDTH or STRIP_W
+    local timelineMax = sidebar.open and timelineNeed or STRIP_W
+    setWindowWidthLimits(timelineMin + SIDE_MIN_WIDTH + fixed, timelineMax + relativeNeed + fixed)
 
     local available = ui.availableSpaceX() - REPORT_WIDTH - 2 * COLUMN_GAP
-    local scale = math.min(1, available / (timelineNeed + relativeNeed))
-    local timelineWidth = math.max(SIDE_MIN_WIDTH, math.floor(timelineNeed * scale))
-    local relativeWidth = math.max(SIDE_MIN_WIDTH, math.floor(relativeNeed * scale))
+    local relativeWidth
+    if sidebar.open then
+        local scale = math.min(1, available / (timelineNeed + relativeNeed))
+        sidebar.width = math.max(SIDE_MIN_WIDTH, math.floor(timelineNeed * scale))
+        relativeWidth = math.max(SIDE_MIN_WIDTH, math.floor(relativeNeed * scale))
+    else
+        relativeWidth = math.max(SIDE_MIN_WIDTH, math.min(relativeNeed, available - STRIP_W))
+    end
 
-    local function sideColumn(id, title, width, content)
+    local function sideColumn(id, title, width, content, header)
         ui.childWindow(id, vec2(width, height), true, function()
             -- Padding, border and scrollbar as CSP actually draws them in this column, used
             -- for next frame's width.
@@ -312,12 +509,21 @@ local function configView()
             ui.pushFont(ui.Font.Title)
             ui.text(title)
             ui.popFont()
+            if header then header() end
             ui.dummy(vec2(0, 4))
             content()
         end)
         ui.sameLine()
     end
-    sideColumn("timelineColumn", "Timeline", timelineWidth, function() timeline.render(sim) end)
+    if sidebar.open then
+        sideColumn("timelineColumn", "Timeline", sidebar.width, function() timeline.render(sim) end, sidebarHeader)
+        if timeline.takeEventChosen() and not isSidebarPinned() then
+            setSidebarOpen(false, sidebar.width - STRIP_W)
+        end
+    else
+        timeline.takeEventChosen()
+        sidebarStrip(height, timelineNeed - STRIP_W)
+    end
     sideColumn("relativeColumn", "Relative", relativeWidth, function() leaderboard.render(sim) end)
     ui.childWindow("reportColumn", vec2(ui.availableSpaceX(), height), false, function()
         if state.settings.uiMode == "detailed" then
@@ -333,16 +539,6 @@ end
 -- right edge where it was; afterwards it goes back to its old position and size.
 local savedWindow -- {position, size} while shrunk
 local wasExecuting = false
-
-local function findAppWindow()
-    for _, w in ipairs(ac.getAppWindows()) do
-        if w.title == "LFM Auto Report" or w.name:find("LFMAutoReport", 1, true) then
-            local accessor = ac.accessAppWindow(w.name)
-            if accessor and accessor:valid() then return accessor end
-        end
-    end
-    return nil
-end
 
 local function shrinkWindow()
     local accessor = findAppWindow()

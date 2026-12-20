@@ -38,6 +38,16 @@ local KIND_COLORS = {
     gained_position = rgbm(0.4, 0.9, 0.4, 1),
     lost_position = rgbm(1, 0.5, 0.5, 1),
 }
+-- Filter checkboxes, in display order.
+local EVENT_TYPES = {
+    {kind = "contact_car", label = "Car contact"},
+    {kind = "contact_track", label = "Barrier"},
+    {kind = "off_track", label = "Off track"},
+    {kind = "loss_of_control", label = "Loss of control"},
+    {kind = "spin", label = "Spin"},
+    {kind = "gained_position", label = "Gained position"},
+    {kind = "lost_position", label = "Lost position"},
+}
 -- Lower is more serious; an incident row is titled after its most serious event.
 local SEVERITY = {
     contact_car = 1, spin = 2, loss_of_control = 3, contact_track = 4,
@@ -45,6 +55,7 @@ local SEVERITY = {
 }
 
 local attemptedKey -- replay we already tried to scan automatically
+local eventChosen = false -- a row was clicked since the last TIMELINE.takeEventChosen()
 local expanded = {} -- incident key -> true
 local cache = {} -- groups for the current events list and focused car
 
@@ -148,7 +159,7 @@ local function buildGroups(focused, frameMs)
     local groups, current = {}, nil
     local window = GROUP_SEC * 1000 / frameMs
     for i, e in ipairs(scan.events) do
-        if involves(e, focused) then
+        if involves(e, focused) and state.isEventKindShown(e.kind) then
             if isPositionChange(e) then
                 groups[#groups + 1] = {events = {e}, first = e.frame, last = e.last, key = focused .. ":" .. i}
             elseif current and e.frame - current.first <= window then
@@ -176,8 +187,9 @@ local function buildGroups(focused, frameMs)
 end
 
 local function getGroups(sim)
-    if cache.events ~= scan.events or cache.focused ~= sim.focusedCar then
-        cache.events, cache.focused = scan.events, sim.focusedCar
+    local filterVersion = state.settings.timelineFilterVersion
+    if cache.events ~= scan.events or cache.focused ~= sim.focusedCar or cache.filterVersion ~= filterVersion then
+        cache.events, cache.focused, cache.filterVersion = scan.events, sim.focusedCar, filterVersion
         cache.groups = buildGroups(sim.focusedCar, sim.replayFrameMs)
     end
     return cache.groups
@@ -194,6 +206,37 @@ end
 ------------------------------------------------------------------------------
 -- Drawing
 ------------------------------------------------------------------------------
+
+-- One checkbox per event type, wrapping onto as many lines as the column needs. Labels
+-- use their event's color.
+local function filterView(width)
+    local spacing = 8
+    local lineStart = ui.getCursorX()
+    local used = 0
+    ui.pushStyleVar(ui.StyleVar.FrameBorderSize, 1)
+    ui.pushStyleColor(ui.StyleColor.Border, rgbm(1, 1, 1, 0.2))
+    for i, t in ipairs(EVENT_TYPES) do
+        local itemW = ui.frameHeight() + ui.measureText(t.label).x + 8
+        if i > 1 then
+            if used + spacing + itemW <= width then
+                ui.sameLine(lineStart + used + spacing)
+                used = used + spacing + itemW
+            else
+                used = itemW
+            end
+        else
+            used = itemW
+        end
+        local shown = state.isEventKindShown(t.kind)
+        ui.pushStyleColor(ui.StyleColor.Text, shown and (KIND_COLORS[t.kind] or rgbm.colors.white) or COLOR_DIM)
+        if ui.checkbox(t.label .. "##filter" .. t.kind, shown) then
+            state.setEventKindShown(t.kind, not shown)
+        end
+        ui.popStyleColor()
+    end
+    ui.popStyleColor()
+    ui.popStyleVar()
+end
 
 local function chooseFile()
     local key = scan.replayKey(ac.getSim())
@@ -213,7 +256,7 @@ end
 
 -- Sets up the perspective view with each car recording around its own part of the
 -- incident: from PRE_ROLL_SEC before its first event to POST_ROLL_SEC after its last,
--- at least MIN_CLIP_SEC long. The replay jumps to Driver 1's start.
+-- at least MIN_CLIP_SEC long. The replay jumps to Driver 1's start, which is locked.
 local function setUpIncident(sim, parties, ranges)
     local frameMs = sim.replayFrameMs
     local function clip(range)
@@ -228,7 +271,8 @@ local function setUpIncident(sim, parties, ranges)
         others[#others + 1] = {carIndex = index, startSec = startSec, endSec = endSec}
     end
     ac.setReplayPosition(utils.secToFrame(d1Start), 0)
-    state.setIncidentPerspectives(d1End - d1Start, others)
+    state.setIncidentPerspectives(d1Start, d1End, others)
+    eventChosen = true
 end
 
 -- One row. arrow: nil (no arrow), true (expanded) or false (collapsed).
@@ -358,6 +402,13 @@ function TIMELINE.requiredWidth(sim)
     return needed
 end
 
+-- True once after an event or incident row was clicked (the view collapses the sidebar).
+function TIMELINE.takeEventChosen()
+    local chosen = eventChosen
+    eventChosen = false
+    return chosen
+end
+
 function TIMELINE.update()
     scan.update()
 end
@@ -377,6 +428,25 @@ function TIMELINE.render(sim)
     end
 
     local width = ui.availableSpaceX()
+    -- Collapsed by default; whether it's open is saved in settings.ini. The title counts
+    -- hidden types so active filters show while closed; "###filters" keeps the node's ID
+    -- (and open state) the same as the title changes.
+    local hiddenCount = 0
+    for _, t in ipairs(EVENT_TYPES) do
+        if not state.isEventKindShown(t.kind) then hiddenCount = hiddenCount + 1 end
+    end
+    local title = hiddenCount > 0 and string.format("Filters (%d hidden)###filters", hiddenCount) or "Filters###filters"
+    -- DefaultOpen only applies the first time the node is drawn, which restores the saved
+    -- state; after that the node keeps its own state and changes are saved.
+    local flags = state.settings.timelineFiltersOpen
+        and bit.bor(ui.TreeNodeFlags.Framed, ui.TreeNodeFlags.DefaultOpen) or ui.TreeNodeFlags.Framed
+    local open = ui.beginTreeNode(title, flags)
+    state.setTimelineFiltersOpen(open)
+    if open then
+        filterView(ui.availableSpaceX())
+        ui.endTreeNode()
+    end
+    ui.dummy(vec2(0, 4))
     if scan.status == "idle" then
         ui.textWrapped("Couldn't find this replay's file. Choose it to scan for events.")
         if ui.button("Choose replay file", vec2(width, 0)) then chooseFile() end
@@ -396,7 +466,9 @@ function TIMELINE.render(sim)
             end
         end
         if #groups == 0 then
-            ui.textWrapped("No events found for " .. ac.getDriverName(sim.focusedCar) .. ".")
+            local anyHidden = next(state.settings.timelineHidden) ~= nil
+            ui.textWrapped((anyHidden and "No events of the checked types for " or "No events found for ")
+                .. ac.getDriverName(sim.focusedCar) .. ".")
         end
         ui.dummy(vec2(0, 6))
         if ui.button("Scan again", vec2(width, 0)) then scan.start(scan.path) end

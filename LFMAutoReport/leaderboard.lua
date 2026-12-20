@@ -13,6 +13,7 @@ local COLOR_ROW = rgbm(1, 1, 1, 0.04)
 local COLOR_SELECTED = rgbm(0, 0.6, 1, 0.3)    -- car already in the perspective view
 local COLOR_FOCUSED = rgbm(1, 0.8, 0, 1)       -- current perspective border
 local COLOR_DIM = rgbm(1, 1, 1, 0.6)
+local COLOR_BACKDROP = rgbm(0, 0, 0, 0.5)      -- playback overlay rows
 
 -- Seconds for one lap of the focused car, used to turn track distance into time.
 local function referenceLapSec(sim, focused)
@@ -49,6 +50,41 @@ local function computeRows(sim)
     end
     table.sort(rows, function(a, b) return a.rel > b.rel end)
     return rows
+end
+
+-- Read-only row for the playback overlay: no camera jump or +/- (either would disturb the
+-- recording), and a dark backdrop since the window background is transparent then.
+local function readOnlyRowView(row, width)
+    local start = ui.getCursor()
+    local rowEnd = start + vec2(width, ROW_H)
+
+    ui.drawRectFilled(start, rowEnd, COLOR_BACKDROP, 3)
+    if state.isDriverSelected(row.carIndex) then
+        ui.drawRectFilled(start, rowEnd, COLOR_SELECTED, 3)
+    end
+    if row.isFocused then
+        ui.drawRect(start, rowEnd, COLOR_FOCUSED, 3, nil, 2)
+    end
+
+    local nameW = width - POS_W - DELTA_W - 8
+
+    ui.setCursor(start + vec2(4, 0))
+    ui.setNextTextBold()
+    ui.textAligned(row.position > 0 and ("P" .. row.position) or "P-", vec2(0, 0.5), vec2(POS_W - 4, ROW_H))
+
+    ui.setCursor(start + vec2(POS_W, 0))
+    if row.isFocused then ui.setNextTextBold() end
+    ui.textAligned(ac.getDriverName(row.carIndex), vec2(0, 0.5), vec2(nameW, ROW_H), true)
+
+    if not row.isFocused then
+        ui.setCursor(start + vec2(POS_W + nameW, 0))
+        ui.pushStyleColor(ui.StyleColor.Text, COLOR_DIM)
+        ui.textAligned(string.format("%+.1f", row.deltaSec), vec2(1, 0.5), vec2(DELTA_W, ROW_H))
+        ui.popStyleColor()
+    end
+
+    ui.setCursor(start)
+    ui.dummy(vec2(width, ROW_H))
 end
 
 local function rowView(row, width)
@@ -136,6 +172,20 @@ function LEADERBOARD.render(sim)
     local width = ui.availableSpaceX()
     for _, row in ipairs(computeRows(sim)) do
         rowView(row, width)
+    end
+end
+
+-- Read-only relative for the playback overlay: the viewed car plus up to `span` cars
+-- ahead of and behind it on track.
+function LEADERBOARD.renderCompact(sim, width, span)
+    local rows = computeRows(sim)
+    local focusedRow
+    for i, row in ipairs(rows) do
+        if row.isFocused then focusedRow = i break end
+    end
+    if not focusedRow then return end
+    for i = math.max(1, focusedRow - span), math.min(#rows, focusedRow + span) do
+        readOnlyRowView(rows[i], width)
     end
 end
 

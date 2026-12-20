@@ -42,6 +42,11 @@ local CONTACT_TOLERANCE = 0.06      -- metres added around each car's outline
 local CONTACT_MERGE_MS = 1800
 local DAMAGE_MERGE_MS = 2000
 local POSITION_HOLD_SEC = 1.0       -- a new position must hold this long to count
+-- Pit lane: a car counts as in the pits when it is within PIT_RADIUS_M of the track's pit lane
+-- AI line (ai/pit_lane.ai), within PIT_HEIGHT_M vertically, and not on the racing surface.
+local PIT_RADIUS_M = 8              -- wide enough to cover the pit boxes beside the line
+local PIT_HEIGHT_M = 3
+local PIT_CELL_M = 16
 
 local abs, sqrt, sin, cos, max, min, floor = math.abs, math.sqrt, math.sin, math.cos, math.max, math.min, math.floor
 
@@ -114,6 +119,43 @@ local function wrapAngle(a)
     return (a + math.pi) % (2 * math.pi) - math.pi
 end
 
+-- Per-car data is kept small, since a long race replay has hundreds of thousands of frames
+-- per car: only position and heading are stored for every frame, and only speed, slip and
+-- track progress for every `step` frames. Everything else is worked out from those.
+
+-- File frame (1-based) of sample s.
+local function frameOf(c, s)
+    return (s - 1) * c.step + 1
+end
+
+-- Whether the car's position at sample s can be used.
+local function sampleOk(c, s)
+    return c.h[(s - 1) * c.step + 1] ~= false
+end
+
+-- Nearest of the SPLINE_POINTS spline points to a track progress (0..1).
+local function splineIndex(prog)
+    return floor(prog * SPLINE_POINTS + 0.5) % SPLINE_POINTS
+end
+
+-- Lap (1 = first) the car is on at file frame i, or nil before the first frame.
+local function lapAt(c, i)
+    local frames = c.lapFrame
+    local lo, hi = 1, #frames
+    if hi == 0 or i < frames[1] then return nil end
+    while lo < hi do
+        local mid = floor((lo + hi + 1) / 2)
+        if frames[mid] <= i then lo = mid else hi = mid - 1 end
+    end
+    return c.lapValue[lo]
+end
+
+-- Distance the car moved since the previous frame.
+local function moved(c, i)
+    local x, y, z = c.x, c.y, c.z
+    return sqrt((x[i] - x[i - 1]) ^ 2 + (y[i] - y[i - 1]) ^ 2 + (z[i] - z[i - 1]) ^ 2)
+end
+
 local function buildSpline()
     if not ac.hasTrackSpline() then return nil end
     local s = {x = {}, z = {}, nx = {}, nz = {}, left = {}, right = {}}
@@ -143,6 +185,58 @@ local function buildSpline()
         s.curv[k] = abs(change) / (2 * n * ds)
     end
     return s
+end
+
+-- Pit lane AI line, as a grid of points for nearby lookups, or nil if the track has none.
+-- File layout (same as fast_lane.ai): int32 version, count, lap time, sample count, then
+-- count points of float32 x, y, z, float32 distance, int32 id.
+local function pitCell(v)
+    return floor(v / PIT_CELL_M) + 10000
+end
+
+local function loadPitLane()
+    local function tryLoad(folder)
+        local path = folder .. "/ai/pit_lane.ai"
+        if not io.fileExists(path) then return nil end
+        local f = io.open(path, "rb")
+        if not f then return nil end
+        local data = f:read("*a"); f:close()
+        if not data or #data < 16 then return nil end
+        local _, count = string.unpack("<i4i4", data, 1)
+        if count < 2 or count > 200000 or #data < 16 + 20 * count then return nil end
+        local grid = {}
+        for k = 0, count - 1 do
+            local x, y, z = string.unpack("<fff", data, 17 + 20 * k)
+            local key = pitCell(x) * 20000 + pitCell(z)
+            local cell = grid[key]
+            if not cell then cell = {}; grid[key] = cell end
+            cell[#cell + 1] = x; cell[#cell + 1] = y; cell[#cell + 1] = z
+        end
+        ac.log(string.format("Timeline: loaded %d pit lane points from %s", count, path))
+        return grid
+    end
+    local ok, grid = pcall(function()
+        return tryLoad(ac.getFolder(ac.FolderID.CurrentTrackLayout)) or tryLoad(ac.getFolder(ac.FolderID.CurrentTrack))
+    end)
+    if not ok then ac.log("Timeline: couldn't read pit lane: " .. tostring(grid)) end
+    return ok and grid or nil
+end
+
+local function nearPitLane(grid, x, y, z)
+    local cx, cz = pitCell(x), pitCell(z)
+    local r2 = PIT_RADIUS_M * PIT_RADIUS_M
+    for gx = cx - 1, cx + 1 do
+        for gz = cz - 1, cz + 1 do
+            local cell = grid[gx * 20000 + gz]
+            if cell then
+                for p = 1, #cell, 3 do
+                    local dx, dz = cell[p] - x, cell[p + 2] - z
+                    if dx * dx + dz * dz <= r2 and abs(cell[p + 1] - y) <= PIT_HEIGHT_M then return true end
+                end
+            end
+        end
+    end
+    return false
 end
 
 local function readReplay(path, sim)
@@ -193,19 +287,28 @@ local function readReplay(path, sim)
         samples = frames
         local m = map[normalize(driver)]
         assert(m and m.model == model, "Driver in replay file isn't in the open replay: " .. driver)
+        local sCount = floor((samples - 1) / step) + 1
+        -- Arrays are allocated at their final size up front, so they never grow (growing
+        -- doubles a table's size and briefly holds the old and new copies).
         local c = {
-            index = m.index, L = m.L, W = m.W,
-            -- every frame (1-based file frame i = replay frame i - 1)
-            x = {}, y = {}, z = {}, ux = {}, uz = {}, move = {}, ok = {}, lap = {}, gains = {},
-            -- every `step` frames
-            sFrame = {}, sOk = {}, sSpeed = {}, sCos = {}, sHead = {}, sProg = {}, sIdx = {},
-            sLat = {}, sLeft = {}, sRight = {},
+            index = m.index, L = m.L, W = m.W, step = step, sCount = sCount,
+            -- every frame (1-based file frame i = replay frame i - 1). h is the heading, or
+            -- false where the position can't be used (bad data, the first frame, a teleport).
+            x = table.new(samples, 0), y = table.new(samples, 0), z = table.new(samples, 0),
+            h = table.new(samples, 0),
+            -- frames where the lap counter changes, and the lap from that frame on
+            lapFrame = {}, lapValue = {},
+            gains = {},
+            -- every `step` frames: sample s is file frame (s - 1) * step + 1. sProg is nil
+            -- where the car isn't near the track spline.
+            sSpeed = table.new(sCount, 0), sCos = table.new(sCount, 0), sProg = table.new(sCount, 0),
         }
         cars[j] = c
         skip(20)
         local stride = 276 + 4 * wings
         local prev = {0, 0, 0, 0, 0}
-        local px, py, pz
+        local px, py, pz, lastLap
+        local s = 0
         local base = 1
         while base <= samples do
             local k = min(4096, samples - base + 1)
@@ -218,34 +321,31 @@ local function readReplay(path, sim)
                 local valid = angle ~= nil and abs(x) < 100000 and abs(y) < 100000 and abs(z) < 100000
                 if not valid then x, y, z, angle = 0, 0, 0, 0 end
                 c.x[i], c.y[i], c.z[i] = x, y, z
-                c.ux[i], c.uz[i] = -sin(angle), cos(angle)
                 local d = px and sqrt((x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2) or 0
-                c.move[i] = d
-                c.ok[i] = valid and i > 1 and d < max(3, ms * 0.16)
+                local ok = valid and i > 1 and d < max(3, ms * 0.16)
+                c.h[i] = ok and angle
                 px, py, pz = x, y, z
 
                 local d1, d2, d3, d4, d5 = data:byte(p + 239, p + 243)
                 local gain = max(d1 - prev[1], d2 - prev[2], d3 - prev[3], d4 - prev[4], d5 - prev[5])
                 if i > 1 and gain > 0 then c.gains[#c.gains + 1] = {i, gain} end
                 prev[1], prev[2], prev[3], prev[4], prev[5] = d1, d2, d3, d4, d5
-                c.lap[i] = data:byte(p + 246) + 1
+                local lap = data:byte(p + 246) + 1
+                if lap ~= lastLap then
+                    c.lapFrame[#c.lapFrame + 1], c.lapValue[#c.lapValue + 1] = i, lap
+                    lastLap = lap
+                end
 
                 if (i - 1) % step == 0 then
-                    local s = #c.sFrame + 1
-                    c.sFrame[s], c.sOk[s], c.sHead[s] = i, c.ok[i], angle
+                    s = s + 1
                     local vx, vz = half(data, p + 164) or 0, half(data, p + 168) or 0
                     local speed = sqrt(vx * vx + vz * vz)
                     c.sSpeed[s] = speed
-                    c.sCos[s] = speed > 0.5 and (vx * c.ux[i] + vz * c.uz[i]) / speed or 1
-                    if spline and c.ok[i] then
+                    c.sCos[s] = speed > 0.5 and (-vx * sin(angle) + vz * cos(angle)) / speed or 1
+                    if spline and ok then
                         probe.x, probe.y, probe.z = x, y, z
                         local prog = ac.worldCoordinateToTrackProgress(probe)
-                        if prog >= 0 then
-                            local idx = floor(prog * SPLINE_POINTS + 0.5) % SPLINE_POINTS
-                            c.sProg[s], c.sIdx[s] = prog, idx
-                            c.sLat[s] = (x - spline.x[idx]) * spline.nx[idx] + (z - spline.z[idx]) * spline.nz[idx]
-                            c.sLeft[s], c.sRight[s] = spline.left[idx], spline.right[idx]
-                        end
+                        if prog >= 0 then c.sProg[s] = prog end
                     end
                 end
                 if v % 256 == 0 then yieldIfDue() end
@@ -268,7 +368,7 @@ end
 local function makeEvent(kind, car, frame, last, fields)
     local e = fields or {}
     e.kind, e.car, e.frame, e.last = kind, car.index, frame, last or frame
-    e.lap = car.lap[frame + 1] or 1
+    e.lap = lapAt(car, frame + 1) or 1
     return e
 end
 
@@ -290,11 +390,15 @@ local function detectCarContacts(cars, samples, ms, events)
             local b = cars[k]
             local lastEvent
             local broad = (sqrt(a.L * a.L + a.W * a.W) + sqrt(b.L * b.L + b.W * b.W) + CONTACT_TOLERANCE) ^ 2
+            local minMove = ms * 0.0007
+            local ahs, bhs, axs, azs, bxs, bzs, ays, bys = a.h, b.h, a.x, a.z, b.x, b.z, a.y, b.y
             for i = 2, samples do
-                if a.ok[i] and b.ok[i] and (a.move[i] + b.move[i]) > ms * 0.0007 and abs(a.y[i] - b.y[i]) < 1.2 then
-                    local dx, dz = b.x[i] - a.x[i], b.z[i] - a.z[i]
-                    if dx * dx + dz * dz <= broad then
-                        local ax, az, bx, bz = a.ux[i], a.uz[i], b.ux[i], b.uz[i]
+                local ah, bh = ahs[i], bhs[i]
+                if ah and bh and abs(ays[i] - bys[i]) < 1.2 then
+                    local dx, dz = bxs[i] - axs[i], bzs[i] - azs[i]
+                    -- Cheapest tests first: most of the time the cars are far apart.
+                    if dx * dx + dz * dz <= broad and moved(a, i) + moved(b, i) > minMove then
+                        local ax, az, bx, bz = -sin(ah), cos(ah), -sin(bh), cos(bh)
                         local dot, cross = abs(ax * bx + az * bz), abs(ax * bz - az * bx)
                         local t = CONTACT_TOLERANCE
                         if abs(dx * ax + dz * az) <= a.L + b.L * dot + b.W * cross + t
@@ -329,8 +433,8 @@ end
 -- Runs of consecutive samples where test(s) is true, as {firstSample, lastSample}.
 local function runs(c, test)
     local out, start = {}, nil
-    for s = 1, #c.sFrame + 1 do
-        local on = s <= #c.sFrame and test(s)
+    for s = 1, c.sCount + 1 do
+        local on = s <= c.sCount and test(s)
         if on and not start then start = s
         elseif not on and start then out[#out + 1] = {start, s - 1}; start = nil end
     end
@@ -343,29 +447,36 @@ local function detectSlides(cars, ms, step, spline, events)
     for _, c in ipairs(cars) do
         -- Calibrate which way the stored heading points: most fast driving is forwards.
         local fwd, back = 0, 0
-        for s = 1, #c.sFrame do
-            if c.sOk[s] and c.sSpeed[s] > 10 then
+        for s = 1, c.sCount do
+            if sampleOk(c, s) and c.sSpeed[s] > 10 then
                 if c.sCos[s] >= 0 then fwd = fwd + 1 else back = back + 1 end
             end
         end
         local sign = back > fwd and -1 or 1
         local function slip(s) return math.deg(math.acos(max(-1, min(1, sign * c.sCos[s])))) end
+        -- sProg is only set when there is a spline.
+        local function idxAt(s)
+            local prog = c.sProg[s]
+            return prog and splineIndex(prog)
+        end
         -- Slip allowed here, given how much the track turns nearby.
         local function threshold(s)
-            local idx = c.sIdx[s]
-            local turn = (spline and idx) and spline.turn[idx] or 0
+            local idx = idxAt(s)
+            local turn = idx and spline.turn[idx] or 0
             return SLIDE_DEG + SLIDE_DEG_PER_TURN_DEG * turn
         end
         -- Rotation beyond what following the track's curve at this speed would need.
         local function yawExcess(s)
-            if s < 2 or not (c.sOk[s] and c.sOk[s - 1]) then return 0 end
-            local yawRate = abs(wrapAngle(c.sHead[s] - c.sHead[s - 1])) / dt
-            local idx = c.sIdx[s]
-            local expected = (spline and idx) and c.sSpeed[s] * spline.curv[idx] or 0
+            if s < 2 then return 0 end
+            local h, hPrev = c.h[frameOf(c, s)], c.h[frameOf(c, s - 1)]
+            if not (h and hPrev) then return 0 end
+            local yawRate = abs(wrapAngle(h - hPrev)) / dt
+            local idx = idxAt(s)
+            local expected = idx and c.sSpeed[s] * spline.curv[idx] or 0
             return yawRate - expected
         end
         for _, r in ipairs(runs(c, function(s)
-            return c.sOk[s] and c.sSpeed[s] > SLIDE_MIN_SPEED and slip(s) > threshold(s)
+            return sampleOk(c, s) and c.sSpeed[s] > SLIDE_MIN_SPEED and slip(s) > threshold(s)
         end)) do
             if r[2] - r[1] + 1 >= minSamples then
                 local peak, peakThreshold, excess = 0, SLIDE_DEG, 0
@@ -377,7 +488,7 @@ local function detectSlides(cars, ms, step, spline, events)
                 if excess >= YAW_EXCESS then
                     local isSpin = peak >= max(SPIN_DEG, peakThreshold + 30)
                     events[#events + 1] = makeEvent(isSpin and "spin" or "loss_of_control", c,
-                        c.sFrame[r[1]] - 1, c.sFrame[r[2]] - 1)
+                        frameOf(c, r[1]) - 1, frameOf(c, r[2]) - 1)
                 end
             end
         end
@@ -394,7 +505,7 @@ local function addControlLossInvolvement(cars, ms, events)
     local byIndex = {}
     for _, c in ipairs(cars) do byIndex[c.index] = c end
     local function distance(a, b, i)
-        if not (a.ok[i] and b.ok[i]) then return math.huge end
+        if not (a.h[i] and b.h[i]) then return math.huge end
         return sqrt((a.x[i] - b.x[i]) ^ 2 + (a.z[i] - b.z[i]) ^ 2)
     end
     local slides = {}
@@ -425,19 +536,21 @@ local function addControlLossInvolvement(cars, ms, events)
     end
 end
 
-local function detectOffTracks(cars, ms, step, events)
+local function detectOffTracks(cars, ms, step, spline, events)
     -- The AI spline's left/right sides aren't documented as a sign convention, so try both and
     -- keep the one that puts fewer samples off track (cars are on track nearly all the time).
     local function outside(c, s, flip)
-        local lat = c.sLat[s]
-        if not lat then return false end
-        local l, r = c.sLeft[s], c.sRight[s]
+        local prog = c.sProg[s] -- only set when there is a spline
+        if not prog then return false end
+        local idx, f = splineIndex(prog), frameOf(c, s)
+        local lat = (c.x[f] - spline.x[idx]) * spline.nx[idx] + (c.z[f] - spline.z[idx]) * spline.nz[idx]
+        local l, r = spline.left[idx], spline.right[idx]
         if flip then l, r = r, l end
         return lat > l + c.W or lat < -(r + c.W)
     end
     local countA, countB = 0, 0
     for _, c in ipairs(cars) do
-        for s = 1, #c.sFrame do
+        for s = 1, c.sCount do
             if outside(c, s, false) then countA = countA + 1 end
             if outside(c, s, true) then countB = countB + 1 end
         end
@@ -448,7 +561,7 @@ local function detectOffTracks(cars, ms, step, events)
         for _, r in ipairs(runs(c, function(s) return outside(c, s, flip) end)) do
             local seconds = (r[2] - r[1] + 1) * sampleSec
             if seconds >= OFFTRACK_MIN_SEC and seconds <= OFFTRACK_MAX_SEC then
-                events[#events + 1] = makeEvent("off_track", c, c.sFrame[r[1]] - 1, c.sFrame[r[2]] - 1, {seconds = seconds})
+                events[#events + 1] = makeEvent("off_track", c, frameOf(c, r[1]) - 1, frameOf(c, r[2]) - 1, {seconds = seconds})
             end
         end
     end
@@ -485,9 +598,9 @@ local function detectTrackContacts(cars, ms, step, contacts, events)
             end
         end
         -- Sudden deceleration with no damage and no car nearby.
-        for s = 2, #c.sFrame do
-            if c.sOk[s] and c.sOk[s - 1] and (c.sSpeed[s - 1] - c.sSpeed[s]) / dt > IMPACT_DECEL then
-                local frame = c.sFrame[s] - 1
+        for s = 2, c.sCount do
+            if sampleOk(c, s) and sampleOk(c, s - 1) and (c.sSpeed[s - 1] - c.sSpeed[s]) / dt > IMPACT_DECEL then
+                local frame = frameOf(c, s) - 1
                 local covered = nearCarContact(c, frame)
                 for _, h in ipairs(hits) do
                     if frame >= h.frame - mergeFrames and frame <= h.last + mergeFrames then covered = true; break end
@@ -517,12 +630,12 @@ local function computeTotals(cars, ms, step)
     local trackLength = max(ac.getSim().trackLengthM, 100)
     local resyncSamples = math.ceil(TOTAL_RESYNC_SEC / dt)
     for _, c in ipairs(cars) do
-        c.total = {}
+        c.total = table.new(c.sCount, 0)
         local prevTotal, prevS, rejected = nil, nil, 0
-        for s = 1, #c.sFrame do
+        for s = 1, c.sCount do
             local prog = c.sProg[s]
-            if c.sOk[s] and prog then
-                local lap = c.lap[c.sFrame[s]] - 1
+            if prog and sampleOk(c, s) then
+                local lap = lapAt(c, frameOf(c, s)) - 1
                 local t = lap + prog
                 if prevTotal then
                     -- The lap counter and the spline reset at slightly different points.
@@ -552,12 +665,12 @@ end
 -- Race end: the leader crossing the line after the race distance, from the session's lap
 -- count or duration. Returns frames (0-based); either can be nil if it can't be worked out.
 local function detectRaceWindow(cars, ms, step, sim)
-    local sampleCount = #cars[1].sFrame
+    local sampleCount = cars[1].sCount
     local startS
     for s = 1, sampleCount do
         local valid, moving = 0, 0
         for _, c in ipairs(cars) do
-            if c.sOk[s] then
+            if sampleOk(c, s) then
                 valid = valid + 1
                 if c.sSpeed[s] > 3 then moving = moving + 1 end
             end
@@ -565,7 +678,7 @@ local function detectRaceWindow(cars, ms, step, sim)
         if valid >= 2 and moving * 2 >= valid then startS = s; break end
     end
     if not startS then return nil, nil end
-    local startFrame = cars[1].sFrame[startS] - 1
+    local startFrame = frameOf(cars[1], startS) - 1
 
     local session = ac.getSession(sim.currentSessionIndex)
     if not session or session.type ~= ac.SessionType.Race then return startFrame, nil end
@@ -583,7 +696,7 @@ local function detectRaceWindow(cars, ms, step, sim)
             if t and (not lead or t > lead) then lead = t end
         end
         if lead and prevLead and floor(lead) > floor(prevLead) then
-            local frame = cars[1].sFrame[s] - 1
+            local frame = frameOf(cars[1], s) - 1
             if timedEnd then
                 if frame >= timedEnd then
                     crossingsAfterTime = crossingsAfterTime + 1
@@ -632,7 +745,7 @@ end
 local function detectPositions(cars, ms, step, events)
     local dt = step * ms / 1000
     local hold = max(1, math.ceil(POSITION_HOLD_SEC / dt))
-    local sampleCount = #cars[1].sFrame
+    local sampleCount = cars[1].sCount
     local swaps = {}
 
     for j = 1, #cars - 1 do
@@ -678,10 +791,10 @@ local function detectPositions(cars, ms, step, events)
         local e = open[key]
         if e and s - e._s <= mergeSamples then
             e.others[#e.others + 1] = other.index
-            e._s, e.last = s, c.sFrame[s] - 1
+            e._s, e.last = s, frameOf(c, s) - 1
         else
             local before = max(1, s - 1)
-            e = makeEvent(kind, c, c.sFrame[s] - 1, c.sFrame[s] - 1, {others = {other.index}, _s = s})
+            e = makeEvent(kind, c, frameOf(c, s) - 1, frameOf(c, s) - 1, {others = {other.index}, _s = s})
             e.from = c.total[before] and rankAt(cars, c, before) or nil
             open[key] = e
             events[#events + 1] = e
@@ -697,6 +810,68 @@ local function detectPositions(cars, ms, step, events)
     for _, e in ipairs(events) do e._s = nil end
 end
 
+-- Marks the samples where each car is in the pit lane (c.sPit[s] = true).
+local function markPitSamples(cars, spline, pit)
+    for _, c in ipairs(cars) do
+        c.sPit = {}
+        for s = 1, c.sCount do
+            if sampleOk(c, s) then
+                local f = frameOf(c, s)
+                local x, y, z = c.x[f], c.y[f], c.z[f]
+                if nearPitLane(pit, x, y, z) then
+                    -- Pit entry and exit share the racing surface; events there still count.
+                    local onTrack = false
+                    local prog = c.sProg[s]
+                    if spline and prog then
+                        local idx = splineIndex(prog)
+                        local lat = (x - spline.x[idx]) * spline.nx[idx] + (z - spline.z[idx]) * spline.nz[idx]
+                        onTrack = abs(lat) <= max(spline.left[idx], spline.right[idx])
+                    end
+                    c.sPit[s] = not onTrack
+                end
+            end
+            if s % 1024 == 0 then yieldIfDue() end
+        end
+    end
+end
+
+-- Drops events where an involved car is in the pit lane at the event's start or end.
+local function removePitEvents(cars, events)
+    local byIndex = {}
+    for _, c in ipairs(cars) do byIndex[c.index] = c end
+    local function inPit(index, frame)
+        local c = byIndex[index]
+        if not c then return false end
+        local s = min(c.sCount, max(1, floor(frame / c.step + 0.5) + 1))
+        return c.sPit[s] == true
+    end
+    local function pitAt(index, e)
+        return inPit(index, e.frame) or inPit(index, e.last)
+    end
+    local out = {}
+    for _, e in ipairs(events) do
+        local keep = not pitAt(e.car, e)
+        if keep and e.other then keep = not pitAt(e.other, e) end
+        if keep and e.others then
+            local others = {}
+            for _, o in ipairs(e.others) do
+                if not pitAt(o, e) then others[#others + 1] = o end
+            end
+            e.others = others
+            keep = #others > 0
+        end
+        if keep and e.involved then
+            local involved = {}
+            for _, o in ipairs(e.involved) do
+                if not pitAt(o, e) then involved[#involved + 1] = o end
+            end
+            e.involved = involved
+        end
+        if keep then out[#out + 1] = e end
+    end
+    return out
+end
+
 local function analyze(path)
     local sim = ac.getSim()
     local cars, samples, ms, step, spline = readReplay(path, sim)
@@ -707,7 +882,7 @@ local function analyze(path)
     detectTrackContacts(cars, ms, step, contacts, events)
     detectSlides(cars, ms, step, spline, events)
     addControlLossInvolvement(cars, ms, events)
-    detectOffTracks(cars, ms, step, events)
+    detectOffTracks(cars, ms, step, spline, events)
     SCAN.raceStartFrame, SCAN.raceEndFrame = nil, nil
     if isRaceReplay(path, sim) then
         computeTotals(cars, ms, step)
@@ -716,6 +891,11 @@ local function analyze(path)
         SCAN.raceStartFrame, SCAN.raceEndFrame = startFrame, endFrame
         ac.log(string.format("Timeline race window: start=%s end=%s", tostring(startFrame), tostring(endFrame)))
         events = limitToRaceWindow(events, startFrame, endFrame, ms)
+    end
+    local pit = loadPitLane()
+    if pit then
+        markPitSamples(cars, spline, pit)
+        events = removePitEvents(cars, events)
     end
     table.sort(events, function(a, b)
         if a.frame ~= b.frame then return a.frame < b.frame end
@@ -732,11 +912,20 @@ local function closeFile()
     if openFile then pcall(function() openFile:close() end); openFile = nil end
 end
 
+-- A scan's per-car data is large and all garbage once it ends. The collector only runs a
+-- full cycle after enough new allocation, which the UI alone takes a long time to reach, so
+-- free it straight away.
+local function freeScanData()
+    collectgarbage("collect")
+end
+
 function SCAN.reset(message)
     closeFile()
+    local wasScanning = co ~= nil
     co = nil
     SCAN.status, SCAN.message, SCAN.progress, SCAN.events = "idle", message or "", 0, {}
     SCAN.path, SCAN.key = nil, nil
+    if wasScanning then freeScanData() end
 end
 
 function SCAN.start(path)
@@ -761,10 +950,12 @@ function SCAN.update()
         SCAN.status = "error"
         SCAN.message = tostring(result):gsub("^.-:%d+: ", "")
         ac.log("Timeline scan failed: " .. tostring(result))
+        freeScanData()
     elseif coroutine.status(co) == "dead" then
         co = nil
         SCAN.events, SCAN.status, SCAN.progress = result, "done", 1
         SCAN.message = #result .. " events found"
+        freeScanData()
     end
 end
 

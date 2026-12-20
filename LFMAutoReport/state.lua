@@ -41,6 +41,10 @@ local STATE = {
     settings = {
         settingsini = nil,
         uiMode = "detailed",
+        timelinePinned = false,
+        timelineHidden = {},       -- event kind -> true when unchecked in the Timeline
+        timelineFilterVersion = 0, -- bumped on every change so the Timeline regroups
+        timelineFiltersOpen = false, -- Filters section expanded
     },
     running = {
         isExecuting = false,
@@ -54,7 +58,43 @@ local STATE = {
 function STATE.loadSettings()
     STATE.settings.settingsini = ac.INIConfig.load(ac.getFolder(ac.FolderID.ScriptOrigin) .. '/settings.ini', ac.INIFormat.ExtendedIncludes)
     STATE.settings.uiMode = STATE.settings.settingsini:get("UI_OPTIONS", "UI_MODE", "detailed")
+    STATE.settings.timelinePinned = STATE.settings.settingsini:get("UI_OPTIONS", "TIMELINE_PINNED", 0) == 1
+    STATE.settings.timelineFiltersOpen = STATE.settings.settingsini:get("UI_OPTIONS", "TIMELINE_FILTERS_OPEN", 0) == 1
+    for _, kind in ipairs(STATE.settings.settingsini:get("UI_OPTIONS", "TIMELINE_HIDDEN", {})) do
+        if kind ~= "" then STATE.settings.timelineHidden[kind] = true end
+    end
     STATE.init.incidentDurationSec = STATE.settings.settingsini:get("JOB_SETTINGS", "DEFAULT_DURATION_SECONDS", 7)
+end
+
+-- Timeline sidebar stays open after clicking an event. Saved in settings.ini.
+function STATE.isTimelinePinned()
+    return STATE.settings.timelinePinned
+end
+
+function STATE.setTimelinePinned(pinned)
+    STATE.settings.timelinePinned = pinned
+    STATE.settings.settingsini:setAndSave("UI_OPTIONS", "TIMELINE_PINNED", pinned and 1 or 0)
+end
+
+function STATE.setTimelineFiltersOpen(open)
+    if STATE.settings.timelineFiltersOpen == open then return end
+    STATE.settings.timelineFiltersOpen = open
+    STATE.settings.settingsini:setAndSave("UI_OPTIONS", "TIMELINE_FILTERS_OPEN", open and 1 or 0)
+end
+
+-- Event types shown in the Timeline. Unchecked ones are saved in settings.ini.
+function STATE.isEventKindShown(kind)
+    return not STATE.settings.timelineHidden[kind]
+end
+
+function STATE.setEventKindShown(kind, shown)
+    local hidden = STATE.settings.timelineHidden
+    hidden[kind] = not shown or nil
+    STATE.settings.timelineFilterVersion = STATE.settings.timelineFilterVersion + 1
+    local list = {}
+    for k in pairs(hidden) do list[#list + 1] = k end
+    table.sort(list)
+    STATE.settings.settingsini:setAndSave("UI_OPTIONS", "TIMELINE_HIDDEN", #list > 0 and list or "")
 end
 
 ------------------------------------------------------------------------------
@@ -124,21 +164,30 @@ function STATE.addDriver(carIndex)
     table.insert(STATE.init.selectedDrivers, newDriver(carIndex, d1.startSec, d1.endSec))
 end
 
--- Sets up the perspective view for an incident. Driver 1 (the focused car) goes back to
--- following the replay, with driver1Length as its length (the caller jumps the replay to
--- Driver 1's start). The added drivers are replaced by `others`, a list of
+-- Sets up the perspective view for an incident. Driver 1 (the focused car) gets
+-- d1StartSec to d1EndSec with its start locked, so moving around the replay to check the
+-- incident doesn't shift it. The added drivers are replaced by `others`, a list of
 -- {carIndex = , startSec = , endSec = }, each with its own time range.
-function STATE.setIncidentPerspectives(driver1Length, others)
-    STATE.setDriver1Locked(false)
-    STATE.init.incidentDurationSec = math.max(MIN_GAP_SEC, driver1Length)
+function STATE.setIncidentPerspectives(d1StartSec, d1EndSec, others)
+    local maxSec = utils.replayMaxSec()
+    local function clamp(startSec, endSec)
+        startSec = math.max(0, startSec)
+        endSec = math.max(startSec + MIN_GAP_SEC, endSec)
+        if maxSec and endSec > maxSec then endSec = maxSec end
+        return startSec, endSec
+    end
+
+    local d1 = STATE.init.selectedDrivers[1]
+    d1.carIndex = ac.getSim().focusedCar
+    d1.startSec, d1.endSec = clamp(d1StartSec, d1EndSec)
+    STATE.init.incidentDurationSec = d1.endSec - d1.startSec
+    STATE.setDriver1Locked(true)
+
     for i = #STATE.init.selectedDrivers, 2, -1 do
         table.remove(STATE.init.selectedDrivers, i)
     end
-    local maxSec = utils.replayMaxSec()
     for _, o in ipairs(others) do
-        local startSec = math.max(0, o.startSec)
-        local endSec = math.max(startSec + MIN_GAP_SEC, o.endSec)
-        if maxSec and endSec > maxSec then endSec = maxSec end
+        local startSec, endSec = clamp(o.startSec, o.endSec)
         table.insert(STATE.init.selectedDrivers, newDriver(o.carIndex, startSec, endSec))
     end
 end
@@ -168,6 +217,14 @@ function STATE.removeDriver(index)
     if index > 1 then
         table.remove(STATE.init.selectedDrivers, index)
     end
+end
+
+-- Moves an added driver so it plays at position `to` (Driver 1 always stays first).
+function STATE.moveDriver(from, to)
+    local list = STATE.init.selectedDrivers
+    to = math.max(2, math.min(#list, to))
+    if from < 2 or from > #list or from == to then return end
+    table.insert(list, to, table.remove(list, from))
 end
 
 ------------------------------------------------------------------------------
