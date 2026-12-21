@@ -1,8 +1,8 @@
 -- Records a whole capture as one OBS video (through obs.lua) and names the
 -- file from the replay: drivers, session, lap, track, car and the LFM session ID.
 --
--- Off unless settings.ini has [OBS] ENABLED=1. Other keys: HOST, PORT, PASSWORD (obs-websocket's
--- server password, empty if authentication is off), RECORD_DIRECTORY (empty = Videos\LFM Auto
+-- Off unless settings.ini has [OBS] ENABLED=1. Other keys: HOST, PORT and PASSWORD (obs-websocket's
+-- server port and password; empty = read from OBS's own obs-websocket config), RECORD_DIRECTORY (empty = Videos\LFM Auto
 -- Report), PROFILE (name of the OBS profile and scene collection the app uses), WIDTH, HEIGHT, FPS,
 -- AUTO_LAUNCH (start OBS if it isn't running, default 1) and OBS_PATH (obs64.exe, empty = look in
 -- the usual install folders). OBS's WebSocket server must be turned on once in OBS itself.
@@ -20,7 +20,7 @@ local scan = require("replayscan")
 local RECORDER = {
     enabled = false,
     host = "127.0.0.1",
-    port = 4455,
+    port = nil,       -- nil = read from OBS's obs-websocket config
     password = "",
     directory = "",
     profile = "LFMAutoReport",
@@ -71,7 +71,7 @@ function RECORDER.loadSettings(ini)
     settingsIni = ini
     RECORDER.enabled = ini:get("OBS", "ENABLED", 0) == 1
     RECORDER.host = ini:get("OBS", "HOST", "127.0.0.1")
-    RECORDER.port = ini:get("OBS", "PORT", 4455)
+    RECORDER.port = tonumber(ini:get("OBS", "PORT", ""))  -- nil = OBS's own port
     RECORDER.password = ini:get("OBS", "PASSWORD", "")
     RECORDER.directory = ini:get("OBS", "RECORD_DIRECTORY", "")
     RECORDER.profile = ini:get("OBS", "PROFILE", "LFMAutoReport")
@@ -168,7 +168,7 @@ end
 local LAUNCH_WAIT_SEC = 45   -- how long a freshly started OBS gets to open its WebSocket server
 local CONNECT_WAIT_SEC = 5   -- how long one connection attempt may take
 local SERVER_OFF_HINT = "turn on Tools > WebSocket Server Settings > Enable WebSocket server in OBS,"
-    .. " and check its port and password match settings.ini"
+    .. " and check its port and password match settings.ini, if PORT or PASSWORD is set there"
 
 -- obs64.exe: OBS_PATH from settings, else the usual installer and Steam locations.
 local function findObs()
@@ -183,6 +183,49 @@ local function findObs()
         if io.fileExists(path) then return path end
     end
     return nil
+end
+
+-- obs-websocket's config.json: a portable install keeps it beside OBS, a normal one in
+-- AppData\Roaming. CSP's AppData folder may be Roaming or its parent, so both are tried.
+local function obsWebSocketConfigPaths()
+    local rel = "\\obs-studio\\plugin_config\\obs-websocket\\config.json"
+    local paths = {}
+    local exe = findObs()
+    local root = exe and exe:match("^(.*)[/\\]bin[/\\]64bit[/\\][^/\\]+$")
+    if root then paths[#paths + 1] = root .. "\\config" .. rel end
+    local appData = ac.getFolder(ac.FolderID.AppData):gsub("[/\\]+$", "")
+    paths[#paths + 1] = appData .. rel
+    paths[#paths + 1] = appData .. "\\Roaming" .. rel
+    local local_ = ac.getFolder(ac.FolderID.AppDataLocal):gsub("[/\\]+$", "")
+    local parent = local_:match("^(.*)[/\\][^/\\]+$")
+    if parent then paths[#paths + 1] = parent .. "\\Roaming" .. rel end
+    return paths
+end
+
+-- OBS's saved WebSocket settings as a table, or nil if the config can't be found or read.
+-- Read on every connection attempt, so a port or password changed in OBS is picked up.
+local function readObsWebSocketConfig()
+    for _, path in ipairs(obsWebSocketConfigPaths()) do
+        local data = io.fileExists(path) and io.load(path)
+        if data then
+            local ok, cfg = pcall(JSON.parse, data)
+            if ok and type(cfg) == "table" then return cfg end
+        end
+    end
+    return nil
+end
+
+-- Port and password to connect with: PORT and PASSWORD from settings.ini when set, else the
+-- ones saved in OBS's own WebSocket settings (port 4455 and no password if those can't be read,
+-- and no password when OBS has authentication off).
+local function connectTarget()
+    local cfg = (RECORDER.port == nil or RECORDER.password == "") and readObsWebSocketConfig() or nil
+    local port = RECORDER.port or (cfg and tonumber(cfg.server_port)) or 4455
+    local password = RECORDER.password
+    if password == "" and cfg and cfg.auth_required ~= false and type(cfg.server_password) == "string" then
+        password = cfg.server_password
+    end
+    return port, password
 end
 
 -- Whether OBS is installed (obs64.exe found). Looked up again at most every few seconds, so
@@ -218,9 +261,12 @@ local function launchObs()
         return false, "OBS isn't running and wasn't found. Start OBS, or set OBS_PATH in settings.ini"
     end
     local args = {"--minimize-to-tray", "--disable-shutdown-check"}
-    -- Make OBS's server use the app's port and password, in case the user changed either in settings.ini.
-    args[#args + 1] = "--websocket_port"
-    args[#args + 1] = tostring(RECORDER.port)
+    -- Make OBS's server use the port and password set in settings.ini, if any; otherwise OBS
+    -- keeps its own, which connectTarget reads.
+    if RECORDER.port then
+        args[#args + 1] = "--websocket_port"
+        args[#args + 1] = tostring(RECORDER.port)
+    end
     if RECORDER.password ~= "" then
         args[#args + 1] = "--websocket_password"
         args[#args + 1] = RECORDER.password
@@ -241,7 +287,8 @@ end
 -- One connection attempt. callback(ok, err) once identified, failed or timed out.
 local function tryConnect(callback)
     obs.close()
-    obs.connect(RECORDER.host, RECORDER.port, RECORDER.password)
+    local port, password = connectTarget()
+    obs.connect(RECORDER.host, port, password)
     local waited = 0
     local function check()
         if obs.state == "ready" then return callback(true) end
@@ -265,7 +312,7 @@ local function connectObs(callback)
         isObsRunning(function(running)
             if running then
                 return callback(false, "OBS is running but its WebSocket server didn't answer on port "
-                    .. tostring(RECORDER.port) .. ": " .. SERVER_OFF_HINT)
+                    .. tostring((connectTarget())) .. ": " .. SERVER_OFF_HINT)
             end
             local launched, launchErr = launchObs()
             if not launched then return callback(false, launchErr) end

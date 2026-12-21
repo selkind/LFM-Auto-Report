@@ -420,6 +420,15 @@ local function obsSettingsView()
     end
     if not state.isObsRecording() then return end
 
+    -- One-time OBS setup. The app reads OBS's port and password itself, so this is all it needs.
+    ui.pushStyleColor(ui.StyleColor.Text, rgbm(1, 1, 1, 0.6))
+    ui.textWrapped("Turn on OBS's WebSocket server once:")
+    ui.textWrapped("1. Open OBS")
+    ui.textWrapped("2. Go to Tools > WebSocket Server Settings")
+    ui.textWrapped('3. Tick "Enable WebSocket server" and click OK')
+    ui.popStyleColor()
+    ui.dummy(vec2(0, 4))
+
     ui.text("Save folder")
     if obsDirText == nil then
         local dir = state.getObsDirectory()
