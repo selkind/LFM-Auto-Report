@@ -1,6 +1,7 @@
 -- Relative leaderboard: every connected car, ordered by track position around the
 -- current perspective (cars ahead on track above it, cars behind below it).
 local state = require("state")
+local scan = require("replayscan")
 
 local LEADERBOARD = {}
 
@@ -42,7 +43,9 @@ local function computeRows(sim)
             table.insert(rows, {
                 carIndex = i,
                 rel = rel,
-                position = car.racePosition,
+                -- AC's racePosition is unreliable in replays on lap 1 and after returns to
+                -- the pits; the replay scan's lap-aware ranking is used when available.
+                position = scan.positionAt(sim, i) or car.racePosition,
                 deltaSec = -rel * lapSec, -- ahead = minus
                 isFocused = i == focusedIndex,
             })

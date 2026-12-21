@@ -271,6 +271,7 @@ local function setUpIncident(sim, parties, ranges)
         others[#others + 1] = {carIndex = index, startSec = startSec, endSec = endSec}
     end
     ac.setReplayPosition(utils.secToFrame(d1Start), 0)
+    state.requestReplayPause()
     state.setIncidentPerspectives(d1Start, d1End, others)
     eventChosen = true
 end

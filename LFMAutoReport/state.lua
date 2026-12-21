@@ -1,4 +1,6 @@
 local utils = require("utils")
+local conditions = require("conditions")
+local recorder = require("recorder")
 
 -- Smallest allowed gap between a driver's start and end, and the +/- step, in seconds.
 local MIN_GAP_SEC = 1
@@ -52,6 +54,11 @@ local STATE = {
         currentPass = 0,
         -- Built by startReplayJob: one entry per driver per camera.
         passes = {},
+        -- Recording each pass with OBS (recorder.lua); never for previews.
+        recording = false,
+        -- nil while the pass plays, else settling | starting | stopping (waiting on OBS).
+        recordPhase = nil,
+        recordWait = 0,
     }
 }
 
@@ -64,6 +71,44 @@ function STATE.loadSettings()
         if kind ~= "" then STATE.settings.timelineHidden[kind] = true end
     end
     STATE.init.incidentDurationSec = STATE.settings.settingsini:get("JOB_SETTINGS", "DEFAULT_DURATION_SECONDS", 7)
+    conditions.setEnabled(STATE.settings.settingsini:get("UI_OPTIONS", "CLEAR_CONDITIONS", 0) == 1)
+    recorder.loadSettings(STATE.settings.settingsini)
+end
+
+-- Clear weather and noon sun for the replay. Saved in settings.ini.
+function STATE.isClearConditions()
+    return conditions.isEnabled()
+end
+
+function STATE.setClearConditions(on)
+    conditions.setEnabled(on)
+    STATE.settings.settingsini:setAndSave("UI_OPTIONS", "CLEAR_CONDITIONS", on and 1 or 0)
+end
+
+-- Record each pass with OBS, and the folder recordings go to. Saved in settings.ini.
+function STATE.isObsRecording()
+    return recorder.isEnabled()
+end
+
+function STATE.setObsRecording(on)
+    recorder.setEnabled(on)
+end
+
+function STATE.isObsInstalled()
+    return recorder.isObsInstalled()
+end
+
+-- The folder as set, "" for the default (see STATE.defaultObsDirectory).
+function STATE.getObsDirectory()
+    return recorder.directory
+end
+
+function STATE.setObsDirectory(dir)
+    recorder.setDirectory(dir)
+end
+
+function STATE.defaultObsDirectory()
+    return recorder.defaultDirectory()
 end
 
 -- Timeline sidebar stays open after clicking an event. Saved in settings.ini.
@@ -108,20 +153,33 @@ local function isValidRange(startSec, endSec)
     return endSec - startSec >= MIN_GAP_SEC
 end
 
--- Driver 1 follows the focused car, and its start follows the replay unless locked.
-function STATE.syncDriver1()
-    local d1 = STATE.init.selectedDrivers[1]
-    d1.carIndex = ac.getSim().focusedCar
-    if STATE.init.driver1StartLocked then return end
+-- With only two drivers, Driver 2 shares Driver 1's start and end; its own times can be
+-- adjusted only once a third driver is added.
+function STATE.isDriver2Linked()
+    return #STATE.init.selectedDrivers == 2
+end
 
-    local startSec = utils.replayNowSec()
-    local endSec = startSec + STATE.init.incidentDurationSec
-    local maxSec = utils.replayMaxSec()
-    if maxSec and endSec > maxSec then
-        endSec = maxSec
-        startSec = math.min(startSec, math.max(0, endSec - MIN_GAP_SEC))
+-- Driver 1 follows the focused car, and its start follows the replay unless locked.
+-- Driver 2 follows Driver 1's times while linked.
+function STATE.syncDriver1()
+    local drivers = STATE.init.selectedDrivers
+    local d1 = drivers[1]
+    d1.carIndex = ac.getSim().focusedCar
+
+    if not STATE.init.driver1StartLocked then
+        local startSec = utils.replayNowSec()
+        local endSec = startSec + STATE.init.incidentDurationSec
+        local maxSec = utils.replayMaxSec()
+        if maxSec and endSec > maxSec then
+            endSec = maxSec
+            startSec = math.min(startSec, math.max(0, endSec - MIN_GAP_SEC))
+        end
+        d1.startSec, d1.endSec = startSec, endSec
     end
-    d1.startSec, d1.endSec = startSec, endSec
+
+    if STATE.isDriver2Linked() then
+        drivers[2].startSec, drivers[2].endSec = d1.startSec, d1.endSec
+    end
 end
 
 function STATE.setDriver1Locked(locked)
@@ -167,7 +225,8 @@ end
 -- Sets up the perspective view for an incident. Driver 1 (the focused car) gets
 -- d1StartSec to d1EndSec with its start locked, so moving around the replay to check the
 -- incident doesn't shift it. The added drivers are replaced by `others`, a list of
--- {carIndex = , startSec = , endSec = }, each with its own time range.
+-- {carIndex = , startSec = , endSec = }, each with its own time range (a lone other
+-- driver is linked to Driver 1's range instead; see isDriver2Linked).
 function STATE.setIncidentPerspectives(d1StartSec, d1EndSec, others)
     local maxSec = utils.replayMaxSec()
     local function clamp(startSec, endSec)
@@ -240,12 +299,53 @@ function STATE.currentPassInfo()
     return STATE.running.passes[STATE.running.currentPass]
 end
 
+-- "Pause Replay" toggles, so press it only when the replay isn't already in the wanted state.
+-- Any nonzero rate counts as moving: rewinding reports a negative rate.
+function STATE.setReplayPaused(paused)
+    if paused == (ac.getSim().replayPlaybackRate ~= 0) then
+        ac.trySimKeyPressCommand("Pause Replay")
+    end
+end
+
+-- Pausing out of fast-forward or rewind can take more than one press (the toggle may land
+-- on normal playback first), so keep pressing for a few frames until the replay stops.
+local PAUSE_TRIES = 4
+local PAUSE_GAP_FRAMES = 2  -- let the rate update before judging a press
+local pauseTries, pauseGap = 0, 0
+
+function STATE.requestReplayPause()
+    pauseTries, pauseGap = PAUSE_TRIES, 0
+    STATE.updateReplayPause()
+end
+
+function STATE.updateReplayPause()
+    if pauseTries <= 0 then return end
+    if ac.getSim().replayPlaybackRate == 0 then
+        pauseTries = 0
+        return
+    end
+    if pauseGap > 0 then
+        pauseGap = pauseGap - 1
+        return
+    end
+    ac.trySimKeyPressCommand("Pause Replay")
+    pauseTries = pauseTries - 1
+    pauseGap = PAUSE_GAP_FRAMES
+end
+
 function STATE.initializeCapturePass()
     local pass = STATE.currentPassInfo()
     local sim = ac.getSim()
 
     if STATE.init.showDriverNames and not sim.driverNamesShown then
         ac.trySimKeyPressCommand("Driver Names", false)
+    end
+
+    if STATE.running.recording and not recorder.isRecording() then
+        -- Hold the first frame until OBS is recording; the main loop resumes the replay.
+        STATE.setReplayPaused(true)
+        STATE.running.recordPhase = "settling"
+        STATE.running.recordWait = 0
     end
 
     ac.setReplayPosition(utils.secToFrame(pass.startSec), 0)
@@ -296,7 +396,11 @@ function STATE.startReplayJob(previewDriver)
 
     STATE.running.passes = buildPasses(previewDriver)
 
-    if sim.replayPlaybackRate < 1 then
+    STATE.running.recording = previewDriver == nil and recorder.isEnabled()
+    STATE.running.recordPhase = nil
+    if STATE.running.recording then
+        recorder.beginJob(STATE.init.selectedDrivers)
+    elseif sim.replayPlaybackRate < 1 then
         ac.trySimKeyPressCommand("Pause Replay")
     end
 
@@ -305,6 +409,13 @@ function STATE.startReplayJob(previewDriver)
 end
 
 function STATE.cleanup()
+    if STATE.running.recording then
+        recorder.endJob()
+    end
+    STATE.running.recording = false
+    STATE.running.recordPhase = nil
+    STATE.running.recordWait = 0
+
     if STATE.init.driverNamesShownBeforeTrigger ~= ac.getSim().driverNamesShown then
         ac.trySimKeyPressCommand("Driver Names")
     end

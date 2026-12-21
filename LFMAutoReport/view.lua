@@ -202,6 +202,10 @@ end
 
 local function timeRangeView(index)
     local d = state.init.selectedDrivers[index]
+    if index == 2 and state.isDriver2Linked() then
+        ui.textColored("Same start and end as Driver 1", rgbm(1, 1, 1, 0.6))
+        return
+    end
     ui.pushID("range" .. tostring(index))
 
     timeWidget("start", "Start", d.startSec, function(delta) state.adjustStart(index, delta) end)
@@ -388,17 +392,86 @@ local function perspectiveView()
     end
 end
 
-local function driverNamesView()
+-- Text in the save folder box while it's being edited; saved when editing ends.
+local obsDirText = nil
+
+local function obsSettingsView()
+    local installed = state.isObsInstalled()
+    -- Without OBS the checkbox is greyed out, unticked and can't be clicked.
+    if not installed then ui.pushDisabled() end
+    if ui.checkbox("Record with OBS", state.isObsRecording()) and installed then
+        state.setObsRecording(not state.isObsRecording())
+    end
+    if not installed then ui.popDisabled() end
+    if ui.itemHovered(ui.HoveredFlags.AllowWhenDisabled) then
+        if installed then
+            ui.setTooltip("Records the whole replay as one video, using OBS's own profile and scenes.\n"
+                .. "OBS is started if it isn't running. Its WebSocket server must be on\n"
+                .. "(in OBS: Tools > WebSocket Server Settings)")
+        else
+            ui.setTooltip("OBS isn't installed. Install it from obsproject.com, or set OBS_PATH\n"
+                .. "in settings.ini if it's installed somewhere else")
+        end
+    end
+    if not installed then
+        ui.textColored("OBS not found", rgbm(1, 1, 1, 0.5))
+    elseif state.settings.uiMode == "detailed" then
+        ui.textWrapped("Starts and stops OBS automatically and names each video after the incident")
+    end
+    if not state.isObsRecording() then return end
+
+    ui.text("Save folder")
+    if obsDirText == nil then
+        local dir = state.getObsDirectory()
+        obsDirText = dir ~= "" and dir or state.defaultObsDirectory()
+    end
+    ui.pushItemWidth(ui.availableSpaceX())
+    local text, _, enter = ui.inputText("##obsDirectory", obsDirText)
+    ui.popItemWidth()
+    obsDirText = text
+    if enter or ui.itemDeactivatedAfterEdit() then
+        -- The default is saved as "", so it follows the user's Videos folder.
+        local value = text:gsub("^%s+", ""):gsub("%s+$", "")
+        state.setObsDirectory(value == state.defaultObsDirectory() and "" or value)
+        obsDirText = nil
+    end
+    if ui.itemHovered() then
+        ui.setTooltip("Folder OBS saves the videos in. Clear it to go back to Videos\\LFM Auto Report")
+    end
+end
+
+local function settingsView()
+    ui.setNextTextBold()
+    ui.text("Settings")
+    ui.separator()
+    ui.dummy(vec2(0, 4))
+
     ui.pushStyleVar(ui.StyleVar.FrameBorderSize, 1)
     ui.pushStyleColor(ui.StyleColor.Border, rgbm(1,1,1,.2))
+
     if ui.checkbox("Driver Names", state.init.showDriverNames) then
         state.init.showDriverNames = not state.init.showDriverNames
     end
-    ui.popStyleColor()
-    ui.popStyleVar()
     if state.settings.uiMode == "detailed" then
         ui.textWrapped("Required for a report submission. Disable if you want to share in the LFM Discord")
     end
+
+    ui.dummy(vec2(0, 4))
+    if ui.checkbox("Ideal Visibility", state.isClearConditions()) then
+        state.setClearConditions(not state.isClearConditions())
+    end
+    if ui.itemHovered() then
+        ui.setTooltip("Shows the replay with clear skies, a dry track and the sun at midday")
+    end
+    if state.settings.uiMode == "detailed" then
+        ui.textWrapped("Keeps the replay visible regardless of rain, fog or time of day")
+    end
+
+    ui.dummy(vec2(0, 4))
+    obsSettingsView()
+
+    ui.popStyleColor()
+    ui.popStyleVar()
 end
 
 local function startButtonView()
@@ -411,7 +484,7 @@ local function startButtonView()
 end
 
 local function warningsView()
-    if state.settings.uiMode == "detailed" then
+    if state.settings.uiMode == "detailed" and not state.isObsRecording() then
         ui.icon(ui.Icons.Warning, vec2(15, 15), rgbm.colors.red)
         ui.sameLine()
         ui.setNextTextBold()
@@ -444,14 +517,13 @@ local function mainView(sim)
 
     ui.dummy(vec2(0, 10))
 
-    driverNamesView()
-
-    ui.dummy(vec2(0, 10))
-
     startButtonView()
 
     ui.dummy(vec2(0, 10))
     warningsView()
+    ui.dummy(vec2(0, 10))
+
+    settingsView()
     ui.dummy(vec2(0, 10))
 end
 

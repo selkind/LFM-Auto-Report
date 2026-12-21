@@ -52,6 +52,32 @@ local abs, sqrt, sin, cos, max, min, floor = math.abs, math.sqrt, math.sin, math
 
 local co, sliceStart, openFile
 
+-- Debug log: teleports, distance re-syncs and race positions, written to scan_debug.log in
+-- the app folder when a scan ends (overwritten each scan).
+local LOG_PATH = ac.getFolder(ac.FolderID.ScriptOrigin) .. "/scan_debug.log"
+local LOG_POSITIONS_SEC = 5   -- race positions are listed this often
+local logLines = {}
+
+local function logLine(fmt, ...)
+    logLines[#logLines + 1] = select("#", ...) > 0 and string.format(fmt, ...) or fmt
+end
+
+local function fmtTime(sec)
+    sec = max(0, sec)
+    return string.format("%d:%02d:%04.1f", floor(sec / 3600), floor(sec / 60) % 60, sec % 60)
+end
+
+local function writeLog()
+    if #logLines == 0 then return end
+    local ok, err = pcall(function()
+        local f = assert(io.open(LOG_PATH, "w"))
+        f:write(table.concat(logLines, "\n"), "\n")
+        f:close()
+    end)
+    if not ok then ac.log("Timeline: couldn't write " .. LOG_PATH .. ": " .. tostring(err)) end
+    logLines = {}
+end
+
 local function yieldIfDue()
     if os.clock() - sliceStart > BUDGET_SEC then coroutine.yield() end
 end
@@ -299,6 +325,7 @@ local function readReplay(path, sim)
             -- frames where the lap counter changes, and the lap from that frame on
             lapFrame = {}, lapValue = {},
             gains = {},
+            jumps = {}, -- frames where the car was teleported
             -- every `step` frames: sample s is file frame (s - 1) * step + 1. sProg is nil
             -- where the car isn't near the track spline.
             sSpeed = table.new(sCount, 0), sCos = table.new(sCount, 0), sProg = table.new(sCount, 0),
@@ -324,6 +351,10 @@ local function readReplay(path, sim)
                 local d = px and sqrt((x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2) or 0
                 local ok = valid and i > 1 and d < max(3, ms * 0.16)
                 c.h[i] = ok and angle
+                -- A jump between two good positions: the car was moved (returned to the pits).
+                if valid and not ok and px and i > 1 and c.h[i - 1] ~= false then
+                    c.jumps[#c.jumps + 1] = i
+                end
                 px, py, pz = x, y, z
 
                 local d1, d2, d3, d4, d5 = data:byte(p + 239, p + 243)
@@ -618,56 +649,21 @@ end
 -- Distance covered in laps for every sample (c.total[s]), kept continuous across the
 -- start/finish line. Needs the track spline; samples without it stay nil.
 --
+-- Laps are counted from the progress wrapping past the line, not from the file's lap
+-- counter: replays only keep that counter for one car (the others stay on 0).
+--
 -- The nearest spline point can jump to another part of the track when a car is off track
 -- or in a pit lane that runs close to a different section. A reading that disagrees with
 -- the car's speed is replaced by dead reckoning; if it keeps disagreeing for
--- TOTAL_RESYNC_SEC (a real teleport, like returning to the pits), it is accepted.
+-- TOTAL_RESYNC_SEC, it is accepted. A real teleport (c.jumps: the game moved the car,
+-- like returning to the pits) is taken at once, at or behind where the car was.
 local TOTAL_SLACK_LAPS = 0.01   -- allowed error on top of speed-based movement
 local TOTAL_RESYNC_SEC = 3
 
-local function computeTotals(cars, ms, step)
-    local dt = step * ms / 1000
-    local trackLength = max(ac.getSim().trackLengthM, 100)
-    local resyncSamples = math.ceil(TOTAL_RESYNC_SEC / dt)
-    for _, c in ipairs(cars) do
-        c.total = table.new(c.sCount, 0)
-        local prevTotal, prevS, rejected = nil, nil, 0
-        for s = 1, c.sCount do
-            local prog = c.sProg[s]
-            if prog and sampleOk(c, s) then
-                local lap = lapAt(c, frameOf(c, s)) - 1
-                local t = lap + prog
-                if prevTotal then
-                    -- The lap counter and the spline reset at slightly different points.
-                    local best = t
-                    for _, cand in ipairs({t - 1, t + 1}) do
-                        if abs(cand - prevTotal) < abs(best - prevTotal) then best = cand end
-                    end
-                    t = best
-                    local expected = c.sSpeed[s] * (s - prevS) * dt / trackLength
-                    local err = abs(t - prevTotal - expected)
-                    if err > TOTAL_SLACK_LAPS + expected * 0.5 and rejected < resyncSamples then
-                        t = prevTotal + expected
-                        rejected = rejected + 1
-                    else
-                        rejected = 0
-                    end
-                elseif lap == 0 and prog > 0.5 then
-                    t = prog - 1 -- on the grid, behind the line
-                end
-                c.total[s], prevTotal, prevS = t, t, s
-            end
-        end
-    end
-end
-
--- Race start: the first sample where most cars are moving (lights out after the grid).
--- Race end: the leader crossing the line after the race distance, from the session's lap
--- count or duration. Returns frames (0-based); either can be nil if it can't be worked out.
-local function detectRaceWindow(cars, ms, step, sim)
-    local sampleCount = cars[1].sCount
-    local startS
-    for s = 1, sampleCount do
+-- First sample where most cars are moving (lights out after the grid), or nil.
+local function raceStartSample(cars)
+    if #cars == 0 then return nil end
+    for s = 1, cars[1].sCount do
         local valid, moving = 0, 0
         for _, c in ipairs(cars) do
             if sampleOk(c, s) then
@@ -675,8 +671,178 @@ local function detectRaceWindow(cars, ms, step, sim)
                 if c.sSpeed[s] > 3 then moving = moving + 1 end
             end
         end
-        if valid >= 2 and moving * 2 >= valid then startS = s; break end
+        if valid >= 2 and moving * 2 >= valid then return s end
     end
+    return nil
+end
+
+-- Where a car is placed when nothing before it counts: on its first reading, or when moved
+-- before the race starts (between the pits and the grid). Past halfway round means behind
+-- the line, waiting to start.
+local function startDistance(prog)
+    return prog > 0.5 and prog - 1 or prog
+end
+
+local function computeTotals(cars, ms, step)
+    local startS = raceStartSample(cars) or 1
+    local dt = step * ms / 1000
+    local trackLength = max(ac.getSim().trackLengthM, 100)
+    local resyncSamples = math.ceil(TOTAL_RESYNC_SEC / dt)
+    local function at(c, s) return fmtTime((frameOf(c, s) - 1) * ms / 1000) end
+    for _, c in ipairs(cars) do
+        c.total = table.new(c.sCount, 0)
+        local name = ac.getDriverName(c.index)
+        logLine("")
+        logLine("Car %d %s: %d teleports, %d lap counter changes", c.index, name, #c.jumps, #c.lapFrame)
+        local prevTotal, prevS, rejected = nil, nil, 0
+        local rejectStart -- sample where the current run of rejected readings began
+        local nextJump = 1 -- index into c.jumps of the first teleport not yet passed
+        for s = 1, c.sCount do
+            local prog = c.sProg[s]
+            if prog and sampleOk(c, s) then
+                local t = prog
+                local teleported = false
+                while c.jumps[nextJump] and c.jumps[nextJump] <= frameOf(c, s) do
+                    teleported = true
+                    nextJump = nextJump + 1
+                end
+                -- The reading on the previous sample's lap; one lap either side of it covers
+                -- crossing the line in either direction.
+                local base = prevTotal and floor(prevTotal) + prog
+                if prevTotal and teleported and s < startS then
+                    -- Moved before the start (pits to grid and back): no distance to keep.
+                    t = startDistance(prog)
+                    logLine("  %s teleport before the start: progress %.3f, distance %.3f -> %.3f",
+                        at(c, s), prog, prevTotal, t)
+                    rejected, rejectStart = 0, nil
+                elseif prevTotal and teleported then
+                    -- Moved by the game (back to the pits, or reset onto the track): it
+                    -- never gains distance, so take the reading at or behind where it was.
+                    t = base - 1
+                    for _, cand in ipairs({base, base + 1}) do
+                        if cand <= prevTotal + TOTAL_SLACK_LAPS then t = cand end
+                    end
+                    logLine("  %s teleport: progress %.3f, distance %.3f -> %.3f", at(c, s), prog, prevTotal, t)
+                    rejected, rejectStart = 0, nil
+                elseif prevTotal then
+                    t = base
+                    for _, cand in ipairs({base - 1, base + 1}) do
+                        if abs(cand - prevTotal) < abs(t - prevTotal) then t = cand end
+                    end
+                    local expected = c.sSpeed[s] * (s - prevS) * dt / trackLength
+                    local err = abs(t - prevTotal - expected)
+                    local bad = err > TOTAL_SLACK_LAPS + expected * 0.5
+                    if bad and rejected < resyncSamples then
+                        if rejected == 0 then rejectStart = s end
+                        t = prevTotal + expected
+                        rejected = rejected + 1
+                    else
+                        -- Runs under half a second are routine noise and left out.
+                        if rejected > 0 and (bad or rejected * dt >= 0.5) then
+                            logLine("  %s-%s %s: progress %.3f, reading %.3f, dead reckoned %.3f",
+                                at(c, rejectStart), at(c, s), bad and "RESYNC (accepted reading)" or "readings rejected",
+                                prog, t, prevTotal + expected)
+                        end
+                        rejected, rejectStart = 0, nil
+                    end
+                else
+                    t = startDistance(prog)
+                    logLine("  %s first reading: progress %.3f, distance %.3f", at(c, s), prog, t)
+                end
+                if prevTotal and floor(t) ~= floor(prevTotal) and not (teleported and s < startS) then
+                    logLine("  %s crossed the line %s: distance %.3f -> %.3f", at(c, s),
+                        t > prevTotal and "forwards" or "backwards", prevTotal, t)
+                end
+                c.total[s], prevTotal, prevS = t, t, s
+            end
+        end
+    end
+end
+
+-- Each event's lap from the car's distance (c.total) where there is one; makeEvent's lap
+-- comes from the file's lap counter, which replays only keep for one car.
+local function setEventLaps(cars, events)
+    local byIndex = {}
+    for _, c in ipairs(cars) do byIndex[c.index] = c end
+    for _, e in ipairs(events) do
+        local c = byIndex[e.car]
+        if c and c.total then
+            local s = min(c.sCount, max(1, floor(e.frame / c.step + 0.5) + 1))
+            -- Nearest earlier reading, if this sample has none (off track, bad data).
+            local t
+            for k = s, max(1, s - 100), -1 do
+                t = c.total[k]
+                if t then break end
+            end
+            if t then e.lap = max(1, floor(t) + 1) end
+        end
+    end
+end
+
+-- Race position of every car at every sample, ranked by c.total (laps plus track
+-- progress, so lap 1, the grid and returns to the pits are handled). Kept after the scan
+-- as one byte per sample per car (0 = unknown): {step = , ranks = {[carIndex] = string}}.
+-- A sample without a reading uses the car's last one.
+local function buildPositions(cars, ms, step)
+    if #cars == 0 then return nil end
+    local sampleCount = cars[1].sCount
+    local n = #cars
+    local last = table.new(n, 0)
+    local buffers = {}
+    for j = 1, n do buffers[j] = table.new(cars[j].sCount, 0) end
+    local logEvery = max(1, floor(LOG_POSITIONS_SEC * 1000 / (ms * step) + 0.5))
+    logLine("")
+    logLine("Race positions every %ds: P<rank> car <index> <name> (distance in laps)", LOG_POSITIONS_SEC)
+    for s = 1, sampleCount do
+        for j = 1, n do
+            local t = cars[j].total[s]
+            if t then last[j] = t end
+        end
+        local order = (s - 1) % logEvery == 0 and {} or nil
+        for j = 1, n do
+            local t, rank = last[j], 0
+            if t then
+                rank = 1
+                for k = 1, n do
+                    local o = last[k]
+                    if o and (o > t or (o == t and k < j)) then rank = rank + 1 end
+                end
+            end
+            buffers[j][s] = min(rank, 255)
+            if order and rank > 0 then order[rank] = j end
+        end
+        if order then
+            local parts = {}
+            for rank = 1, n do
+                local j = order[rank]
+                if j then
+                    parts[#parts + 1] = string.format("P%d %d %s (%.3f)", rank, cars[j].index,
+                        ac.getDriverName(cars[j].index), last[j])
+                end
+            end
+            logLine("%s  %s", fmtTime((s - 1) * step * ms / 1000), table.concat(parts, " | "))
+        end
+        if s % 256 == 0 then yieldIfDue() end
+    end
+    local unpackFn = unpack or table.unpack
+    local ranks = {}
+    for j = 1, n do
+        local buf, parts = buffers[j], {}
+        for i = 1, #buf, 4096 do
+            parts[#parts + 1] = string.char(unpackFn(buf, i, min(#buf, i + 4095)))
+        end
+        ranks[cars[j].index] = table.concat(parts)
+        buffers[j] = nil
+    end
+    return {step = step, ranks = ranks}
+end
+
+-- Race start: the first sample where most cars are moving (lights out after the grid).
+-- Race end: the leader crossing the line after the race distance, from the session's lap
+-- count or duration. Returns frames (0-based); either can be nil if it can't be worked out.
+local function detectRaceWindow(cars, ms, step, sim)
+    local sampleCount = cars[1].sCount
+    local startS = raceStartSample(cars)
     if not startS then return nil, nil end
     local startFrame = frameOf(cars[1], startS) - 1
 
@@ -875,6 +1041,11 @@ end
 local function analyze(path)
     local sim = ac.getSim()
     local cars, samples, ms, step, spline = readReplay(path, sim)
+    logLine("Replay: %s", path)
+    logLine("Track: %s %s, %.0f m, %d cars, %d frames of %.1f ms, analysed every %d frames, race: %s",
+        ac.getTrackID(), ac.getTrackLayout(), sim.trackLengthM, #cars, samples, ms, step,
+        tostring(isRaceReplay(path, sim)))
+    logLine("Times are replay time (h:mm:ss.s). Distance is laps done + progress round the lap.")
     local events = {}
     SCAN.message = "Finding contact between cars"
     local contacts = detectCarContacts(cars, samples, ms, events)
@@ -884,14 +1055,21 @@ local function analyze(path)
     addControlLossInvolvement(cars, ms, events)
     detectOffTracks(cars, ms, step, spline, events)
     SCAN.raceStartFrame, SCAN.raceEndFrame = nil, nil
+    computeTotals(cars, ms, step)
     if isRaceReplay(path, sim) then
-        computeTotals(cars, ms, step)
+        SCAN.message = "Working out race positions"
+        SCAN.positions = buildPositions(cars, ms, step)
         detectPositions(cars, ms, step, events)
         local startFrame, endFrame = detectRaceWindow(cars, ms, step, sim)
         SCAN.raceStartFrame, SCAN.raceEndFrame = startFrame, endFrame
         ac.log(string.format("Timeline race window: start=%s end=%s", tostring(startFrame), tostring(endFrame)))
+        logLine("")
+        logLine("Race window: start %s, end %s",
+            startFrame and fmtTime(startFrame * ms / 1000) or "unknown",
+            endFrame and fmtTime(endFrame * ms / 1000) or "unknown")
         events = limitToRaceWindow(events, startFrame, endFrame, ms)
     end
+    setEventLaps(cars, events)
     local pit = loadPitLane()
     if pit then
         markPitSamples(cars, spline, pit)
@@ -924,7 +1102,7 @@ function SCAN.reset(message)
     local wasScanning = co ~= nil
     co = nil
     SCAN.status, SCAN.message, SCAN.progress, SCAN.events = "idle", message or "", 0, {}
-    SCAN.path, SCAN.key = nil, nil
+    SCAN.path, SCAN.key, SCAN.positions = nil, nil, nil
     if wasScanning then freeScanData() end
 end
 
@@ -932,7 +1110,20 @@ function SCAN.start(path)
     SCAN.reset()
     SCAN.path, SCAN.key = path, SCAN.replayKey(ac.getSim())
     SCAN.status, SCAN.message = "scanning", "Reading replay file"
+    logLines = {}
     co = coroutine.create(function() return analyze(path) end)
+end
+
+-- A car's race position at the current replay frame, from the finished scan of this
+-- replay; nil when there is none (not a race, scan not done, or another replay).
+function SCAN.positionAt(sim, carIndex)
+    local p = SCAN.positions
+    if not p or SCAN.status ~= "done" or SCAN.key ~= SCAN.replayKey(sim) then return nil end
+    local ranks = p.ranks[carIndex]
+    if not ranks or #ranks == 0 then return nil end
+    local s = min(#ranks, max(1, floor(sim.replayCurrentFrame / p.step + 0.5) + 1))
+    local rank = ranks:byte(s)
+    return rank > 0 and rank or nil
 end
 
 -- Call every frame; does a few milliseconds of work at a time.
@@ -947,14 +1138,20 @@ function SCAN.update()
     local ok, result = coroutine.resume(co)
     if not ok then
         closeFile(); co = nil
-        SCAN.status = "error"
+        SCAN.status, SCAN.positions = "error", nil
         SCAN.message = tostring(result):gsub("^.-:%d+: ", "")
         ac.log("Timeline scan failed: " .. tostring(result))
+        logLine("")
+        logLine("Scan failed: %s", tostring(result))
+        writeLog()
         freeScanData()
     elseif coroutine.status(co) == "dead" then
         co = nil
         SCAN.events, SCAN.status, SCAN.progress = result, "done", 1
         SCAN.message = #result .. " events found"
+        logLine("")
+        logLine("Scan done: %d events", #result)
+        writeLog()
         freeScanData()
     end
 end
