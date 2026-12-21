@@ -53,12 +53,19 @@ local abs, sqrt, sin, cos, max, min, floor = math.abs, math.sqrt, math.sin, math
 local co, sliceStart, openFile
 
 -- Debug log: teleports, distance re-syncs and race positions, written to scan_debug.log in
--- the app folder when a scan ends (overwritten each scan).
+-- the app folder when a scan ends (overwritten each scan). Off unless settings.ini has
+-- [DEBUG] SCAN_LOG=1 (set through SCAN.setDebugLog).
 local LOG_PATH = ac.getFolder(ac.FolderID.ScriptOrigin) .. "/scan_debug.log"
 local LOG_POSITIONS_SEC = 5   -- race positions are listed this often
 local logLines = {}
+local debugLog = false
+
+function SCAN.setDebugLog(on)
+    debugLog = on
+end
 
 local function logLine(fmt, ...)
+    if not debugLog then return end
     logLines[#logLines + 1] = select("#", ...) > 0 and string.format(fmt, ...) or fmt
 end
 
@@ -798,7 +805,7 @@ local function buildPositions(cars, ms, step)
             local t = cars[j].total[s]
             if t then last[j] = t end
         end
-        local order = (s - 1) % logEvery == 0 and {} or nil
+        local order = debugLog and (s - 1) % logEvery == 0 and {} or nil
         for j = 1, n do
             local t, rank = last[j], 0
             if t then

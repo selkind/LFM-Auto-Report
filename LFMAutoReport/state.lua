@@ -1,6 +1,7 @@
 local utils = require("utils")
 local conditions = require("conditions")
 local recorder = require("recorder")
+local scan = require("replayscan")
 
 -- Smallest allowed gap between a driver's start and end, and the +/- step, in seconds.
 local MIN_GAP_SEC = 1
@@ -83,6 +84,7 @@ function STATE.loadSettings()
     STATE.settings.inputsScale = STATE.settings.settingsini:get("UI_OPTIONS", "PLAYBACK_INPUTS_SCALE", 1)
     STATE.settings.inputsColumns = STATE.settings.settingsini:get("UI_OPTIONS", "PLAYBACK_INPUTS_COLUMNS", 2)
     recorder.loadSettings(STATE.settings.settingsini)
+    scan.setDebugLog(STATE.settings.settingsini:get("DEBUG", "SCAN_LOG", 0) == 1)
 end
 
 -- Driver input tile scale and tiles per row, from the user's last resize of the Inputs window.
