@@ -8,6 +8,13 @@ local VIEW = {}
 local REPORT_WIDTH = 270   -- report column (Driver 1, perspectives, Start button)
 local SIDE_MIN_WIDTH = 200 -- Timeline and Relative columns never get narrower than this
 local COLUMN_GAP = 8       -- default horizontal item spacing between the two columns
+local ARROW_GAP = 38       -- wider gap between Relative and the report column, holding the arrow
+local ARROW_SIZE_HINT = 24 -- arrow icon's width and height
+local ARROW_PAD_RIGHT = 8  -- space between the arrow and the perspective cards
+local COLOR_ARROW = rgbm(1, 1, 1, 0.8)
+-- Screen y of the top of the perspective list, set while the report column draws, so the arrow
+-- from Relative can point at it.
+local perspectiveTopY = nil
 local TEXT_SLACK = 8       -- a few pixels so text measured to the pixel isn't cut off with "..."
 -- Space each side column's padding, border and scrollbar take. Starts as an estimate and is
 -- measured from the real layout every frame, per column, since only one may be scrolling.
@@ -33,12 +40,10 @@ local function findAppWindow()
     return nil
 end
 
--- Timeline sidebar. It collapses into a thin strip left of the Relative column after an event
--- is clicked, unless pinned. The window keeps its right edge, so the sidebar folds to the right.
+-- Timeline sidebar. Its arrow button collapses it into a thin strip left of the Relative column.
+-- The window keeps its right edge, so the sidebar folds to the right.
 local STRIP_W = 22
 local sidebar = {open = true, width = 0} -- width: as drawn last frame
-local COLOR_PINNED = rgbm(1, 0.8, 0, 1)
-local isSidebarPinned, setSidebarPinned = state.isTimelinePinned, state.setTimelinePinned
 
 -- delta: how much wider the window gets when opening (narrower when closing).
 local function setSidebarOpen(open, delta)
@@ -56,19 +61,10 @@ local function setSidebarOpen(open, delta)
     accessor:move(vec2(x, position.y))
 end
 
--- Pin and collapse buttons, right-aligned on the Timeline title row.
+-- Collapse button, right-aligned on the Timeline title row.
 local function sidebarHeader()
-    local pinned = isSidebarPinned()
     local size = vec2(22, 22)
-    ui.sameLine(ui.getCursorX() + ui.availableSpaceX() - 2 * size.x - 4)
-    if ui.iconButton(ui.Icons.Pin, size, pinned and COLOR_PINNED or rgbm(1, 1, 1, 0.4)) then
-        setSidebarPinned(not pinned)
-    end
-    if ui.itemHovered() then
-        ui.setTooltip(pinned and "Pinned: stays open after clicking an event. Click to unpin"
-            or "Collapses after clicking an event. Click to pin it open")
-    end
-    ui.sameLine(0, 4)
+    ui.sameLine(ui.getCursorX() + ui.availableSpaceX() - size.x)
     if ui.iconButton(ui.Icons.ArrowRight, size) then
         setSidebarOpen(false, sidebar.width - STRIP_W)
     end
@@ -522,6 +518,7 @@ local function mainView(sim)
 
     ui.dummy(vec2(0, 10))
 
+    perspectiveTopY = ui.cursorScreenPos().y
     perspectiveView()
 
     ui.dummy(vec2(0, 10))
@@ -566,13 +563,13 @@ local function configView()
     local timelineNeed = math.max(SIDE_MIN_WIDTH, timeline.requiredWidth(sim) + sideOverhead.timelineColumn + TEXT_SLACK)
     local relativeNeed = math.max(SIDE_MIN_WIDTH, leaderboard.requiredWidth(sim) + sideOverhead.relativeColumn + TEXT_SLACK)
     local windowPadding = ui.windowWidth() - ui.availableSpaceX()
-    local fixed = REPORT_WIDTH + 2 * COLUMN_GAP + windowPadding
+    local fixed = REPORT_WIDTH + COLUMN_GAP + ARROW_GAP + windowPadding
     -- Collapsed, the timeline's column is just the strip that opens it.
     local timelineMin = sidebar.open and SIDE_MIN_WIDTH or STRIP_W
     local timelineMax = sidebar.open and timelineNeed or STRIP_W
     setWindowWidthLimits(timelineMin + SIDE_MIN_WIDTH + fixed, timelineMax + relativeNeed + fixed)
 
-    local available = ui.availableSpaceX() - REPORT_WIDTH - 2 * COLUMN_GAP
+    local available = ui.availableSpaceX() - REPORT_WIDTH - COLUMN_GAP - ARROW_GAP
     local relativeWidth
     if sidebar.open then
         local scale = math.min(1, available / (timelineNeed + relativeNeed))
@@ -582,7 +579,7 @@ local function configView()
         relativeWidth = math.max(SIDE_MIN_WIDTH, math.min(relativeNeed, available - STRIP_W))
     end
 
-    local function sideColumn(id, title, width, content, header)
+    local function sideColumn(id, title, width, content, header, gapAfter)
         ui.childWindow(id, vec2(width, height), true, function()
             -- Padding, border and scrollbar as CSP actually draws them in this column, used
             -- for next frame's width.
@@ -594,18 +591,17 @@ local function configView()
             ui.dummy(vec2(0, 4))
             content()
         end)
-        ui.sameLine()
+        ui.sameLine(0, gapAfter or -1)
     end
     if sidebar.open then
         sideColumn("timelineColumn", "Timeline", sidebar.width, function() timeline.render(sim) end, sidebarHeader)
-        if timeline.takeEventChosen() and not isSidebarPinned() then
-            setSidebarOpen(false, sidebar.width - STRIP_W)
-        end
     else
-        timeline.takeEventChosen()
         sidebarStrip(height, timelineNeed - STRIP_W)
     end
-    sideColumn("relativeColumn", "Relative", relativeWidth, function() leaderboard.render(sim) end)
+    sideColumn("relativeColumn", "Relative", relativeWidth, function() leaderboard.render(sim) end, nil, ARROW_GAP)
+    -- Report column's top-left, window-local and on screen, for placing the arrow afterwards.
+    local columnLocal, columnScreen = ui.getCursor(), ui.cursorScreenPos()
+    perspectiveTopY = nil
     ui.childWindow("reportColumn", vec2(ui.availableSpaceX(), height), false, function()
         if state.settings.uiMode == "detailed" then
             instructionsView()
@@ -614,6 +610,17 @@ local function configView()
         mainView(sim)
         uiModeView()
     end)
+
+    -- Arrow in the gap, from Relative towards the perspective list, as a hint that the + next
+    -- to a driver's name adds a perspective. Hidden when the list is scrolled out of view.
+    if perspectiveTopY then
+        local half = ARROW_SIZE_HINT / 2
+        local y = columnLocal.y + (perspectiveTopY - columnScreen.y) + 11
+        if y > columnLocal.y + half and y < columnLocal.y + height - half then
+            local cx = columnLocal.x - ARROW_PAD_RIGHT - half
+            ui.drawIcon(ui.Icons.ArrowRight, vec2(cx - half, y - half), vec2(cx + half, y + half), COLOR_ARROW)
+        end
+    end
 end
 
 -- While capturing or previewing, the window shrinks to the run overlay's width, keeping its

@@ -43,7 +43,6 @@ local STATE = {
     settings = {
         settingsini = nil,
         uiMode = "detailed",
-        timelinePinned = false,
         timelineHidden = {},       -- event kind -> true when unchecked in the Timeline
         timelineFilterVersion = 0, -- bumped on every change so the Timeline regroups
         timelineFiltersOpen = false, -- Filters section expanded
@@ -65,7 +64,6 @@ local STATE = {
 function STATE.loadSettings()
     STATE.settings.settingsini = ac.INIConfig.load(ac.getFolder(ac.FolderID.ScriptOrigin) .. '/settings.ini', ac.INIFormat.ExtendedIncludes)
     STATE.settings.uiMode = STATE.settings.settingsini:get("UI_OPTIONS", "UI_MODE", "detailed")
-    STATE.settings.timelinePinned = STATE.settings.settingsini:get("UI_OPTIONS", "TIMELINE_PINNED", 0) == 1
     STATE.settings.timelineFiltersOpen = STATE.settings.settingsini:get("UI_OPTIONS", "TIMELINE_FILTERS_OPEN", 0) == 1
     for _, kind in ipairs(STATE.settings.settingsini:get("UI_OPTIONS", "TIMELINE_HIDDEN", {})) do
         if kind ~= "" then STATE.settings.timelineHidden[kind] = true end
@@ -109,16 +107,6 @@ end
 
 function STATE.defaultObsDirectory()
     return recorder.defaultDirectory()
-end
-
--- Timeline sidebar stays open after clicking an event. Saved in settings.ini.
-function STATE.isTimelinePinned()
-    return STATE.settings.timelinePinned
-end
-
-function STATE.setTimelinePinned(pinned)
-    STATE.settings.timelinePinned = pinned
-    STATE.settings.settingsini:setAndSave("UI_OPTIONS", "TIMELINE_PINNED", pinned and 1 or 0)
 end
 
 function STATE.setTimelineFiltersOpen(open)
@@ -198,13 +186,25 @@ function STATE.adjustStart(index, deltaSec)
     local startSec = d.startSec + deltaSec
     if isValidRange(startSec, d.endSec) then
         d.startSec = startSec
+    elseif deltaSec > 0 and isValidRange(startSec, d.endSec + deltaSec) then
+        -- Start + with End right behind: End moves too, keeping the length.
+        d.startSec, d.endSec = startSec, d.endSec + deltaSec
     end
 end
 
 function STATE.adjustEnd(index, deltaSec)
     local d = STATE.init.selectedDrivers[index]
     local endSec = d.endSec + deltaSec
-    if not isValidRange(d.startSec, endSec) then return end
+    if not isValidRange(d.startSec, endSec) then
+        -- End − with Start right ahead: Start moves too, keeping the length. For Driver 1
+        -- that locks Start, as moving it by hand does.
+        local startSec = d.startSec + deltaSec
+        if deltaSec < 0 and isValidRange(startSec, endSec) then
+            if index == 1 then STATE.setDriver1Locked(true) end
+            d.startSec, d.endSec = startSec, endSec
+        end
+        return
+    end
     if index == 1 and not STATE.init.driver1StartLocked then
         -- Unlocked: End sets the length, which syncDriver1 keeps as Start moves.
         STATE.init.incidentDurationSec = endSec - d.startSec
@@ -259,13 +259,13 @@ function STATE.findDriverIndex(carIndex)
     return nil
 end
 
--- Like findDriverIndex but skips Driver 1, so a car that is both Driver 1 and an
--- added driver still finds its removable entry.
-function STATE.findAddedDriverIndex(carIndex)
+-- How many added perspectives (Driver 2 onwards) show this car; a car can be added more than once.
+function STATE.countAddedDriver(carIndex)
+    local count = 0
     for i = 2, #STATE.init.selectedDrivers do
-        if STATE.init.selectedDrivers[i].carIndex == carIndex then return i end
+        if STATE.init.selectedDrivers[i].carIndex == carIndex then count = count + 1 end
     end
-    return nil
+    return count
 end
 
 function STATE.isDriverSelected(carIndex)

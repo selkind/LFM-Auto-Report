@@ -407,7 +407,11 @@ function RECORDER.beginJob(drivers)
     local sim = ac.getSim()
     local path = scan.path or scan.findReplayPath(sim)
     local reporter = drivers[1].carIndex
-    local reported = drivers[2] and drivers[2].carIndex
+    -- The first added driver that isn't Driver 1's car, since a car can be added more than once.
+    local reported = nil
+    for i = 2, #drivers do
+        if drivers[i].carIndex ~= reporter then reported = drivers[i].carIndex break end
+    end
     job = {
         reporter = reporter,
         reported = reported,

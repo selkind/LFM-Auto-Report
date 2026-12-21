@@ -9,6 +9,8 @@ local ROW_H = 22
 local POS_W = 32
 local DELTA_W = 44
 local BUTTON_W = 22
+local BUTTON_PAD = 3 -- +/- button's frame padding, set so the bold + can be placed over it
+local BOLD_OFFSETS = {vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(1, 1)}
 
 local COLOR_ROW = rgbm(1, 1, 1, 0.04)
 local COLOR_SELECTED = rgbm(0, 0.6, 1, 0.3)    -- car already in the perspective view
@@ -134,22 +136,27 @@ local function rowView(row, width)
         ui.popStyleColor()
     end
 
-    -- - removes the car's added entry, + adds it. A car that is only Driver 1 (the
-    -- focused car) can't be removed, so its row has no button.
-    local addedIndex = state.findAddedDriverIndex(row.carIndex)
-    if addedIndex or not selected then
+    -- + adds another perspective of this car, every time it's clicked, so a car can appear more
+    -- than once (Driver 1's car included). Perspectives are removed with their card's trash button.
+    do
         ui.setCursor(start + vec2(width - BUTTON_W, 2))
-        ui.pushID("lbToggle" .. tostring(row.carIndex))
-        local icon = addedIndex and ui.Icons.Minus or ui.Icons.Plus
-        if ui.iconButton(icon, vec2(BUTTON_W - 2, ROW_H - 4)) then
-            if addedIndex then
-                state.removeDriver(addedIndex)
-            else
-                state.addDriver(row.carIndex)
-            end
+        ui.pushID("lbAdd" .. tostring(row.carIndex))
+        -- Icons have no bold weight, so the + is drawn by hand as copies offset by a pixel
+        -- over a button whose own icon is transparent.
+        local clicked = ui.iconButton(ui.Icons.Plus, vec2(BUTTON_W - 2, ROW_H - 4),
+            rgbm.colors.transparent, nil, BUTTON_PAD)
+        local min, max = ui.itemRectMin(), ui.itemRectMax()
+        local side = math.min(max.x - min.x, max.y - min.y) - 2 * BUTTON_PAD
+        local p1 = vec2((min.x + max.x - side) / 2, (min.y + max.y - side) / 2)
+        local p2 = vec2(p1.x + side, p1.y + side)
+        for _, o in ipairs(BOLD_OFFSETS) do
+            ui.drawIcon(ui.Icons.Plus, p1 + o, p2 + o, rgbm.colors.white)
         end
+        if clicked then state.addDriver(row.carIndex) end
         if ui.itemHovered() then
-            ui.setTooltip(addedIndex and "Remove from perspectives" or "Add to perspectives")
+            local count = state.countAddedDriver(row.carIndex)
+            ui.setTooltip(count == 0 and "Add to perspectives"
+                or string.format("Add another perspective of this car (%d added)", count))
         end
         ui.popID()
     end

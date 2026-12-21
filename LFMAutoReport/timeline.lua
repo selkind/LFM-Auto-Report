@@ -55,7 +55,6 @@ local SEVERITY = {
 }
 
 local attemptedKey -- replay we already tried to scan automatically
-local eventChosen = false -- a row was clicked since the last TIMELINE.takeEventChosen()
 local expanded = {} -- incident key -> true
 local cache = {} -- groups for the current events list and focused car
 
@@ -273,7 +272,6 @@ local function setUpIncident(sim, parties, ranges)
     ac.setReplayPosition(utils.secToFrame(d1Start), 0)
     state.requestReplayPause()
     state.setIncidentPerspectives(d1Start, d1End, others)
-    eventChosen = true
 end
 
 -- One row. arrow: nil (no arrow), true (expanded) or false (collapsed).
@@ -401,13 +399,6 @@ function TIMELINE.requiredWidth(sim)
         end
     end
     return needed
-end
-
--- True once after an event or incident row was clicked (the view collapses the sidebar).
-function TIMELINE.takeEventChosen()
-    local chosen = eventChosen
-    eventChosen = false
-    return chosen
 end
 
 function TIMELINE.update()
