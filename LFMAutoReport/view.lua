@@ -2,6 +2,7 @@ local state = require("state")
 local utils = require("utils")
 local leaderboard = require("leaderboard")
 local timeline = require("timeline")
+local driverInputs = require("driverinputs")
 
 local VIEW = {}
 
@@ -117,7 +118,19 @@ local function runDriverRow(index, d, pass)
     ui.dummy(vec2(RUN_WIDTH, RUN_ROW_H))
 end
 
-local function runView()
+-- The three playback overlays, each in its own window (see manifest.ini) so they can be placed
+-- independently. They're only open while a capture or preview runs.
+local PLAYBACK_WINDOWS = {"playbackList", "playbackRelative", "playbackInputs"}
+local findWindow -- defined below with the window placement code
+-- Inputs window sizing. count: tiles the window was last sized for (nil when closed);
+-- expected: window size it should have; renderScale/renderColumns: what's drawn while the user
+-- drags its edge (renderScale also when the saved scale didn't fit on screen); resizing: dragging.
+local inputsLayout = {}
+-- Inputs window's free size range (MIN_SIZE in manifest.ini), restored after it's been pinned.
+local INPUTS_MIN_SIZE, INPUTS_MAX_SIZE = vec2(120, 80), vec2(100000, 100000)
+
+function VIEW.renderPlaybackList()
+    if not state.running.isExecuting then return end
     local pass = state.currentPassInfo()
     local preview = state.running.previewDriver
     ui.setNextTextBold()
@@ -134,11 +147,79 @@ local function runView()
         state.emergencyAbort("Cancelled")
     end
     ui.popStyleColor(1)
+end
 
-    ui.dummy(vec2(0, 8))
+function VIEW.renderPlaybackRelative()
+    if not state.running.isExecuting then return end
     ui.setNextTextBold()
     ui.textColored("Relative", COLOR_CURRENT)
     leaderboard.renderCompact(ac.getSim(), RUN_WIDTH, RUN_RELATIVE_SPAN)
+end
+
+function VIEW.renderPlaybackInputs()
+    if not state.running.isExecuting then return end
+    local preview = state.running.previewDriver
+    ui.setNextTextBold()
+    ui.textColored("Inputs", COLOR_CURRENT)
+    local cars = {}
+    for i, d in ipairs(state.init.selectedDrivers) do
+        if not preview or preview == i then table.insert(cars, d.carIndex) end
+    end
+    cars = driverInputs.uniqueCars(cars)
+    local n = #cars
+    if n == 0 then return end
+
+    -- The tile scale is what's kept, not the window size: when the user resizes the window the
+    -- scale (and, with several tiles, the column count) is taken from it and saved; when the
+    -- number of tiles changes the window is resized to hold them all at that scale.
+    local settings = state.settings
+    local windowSize, space = ui.windowSize(), ui.availableSpace()
+    local overhead = windowSize - space -- padding, title bar and the "Inputs" heading
+    local columns, scale = settings.inputsColumns, settings.inputsScale
+    local sizeChanged = inputsLayout.expected
+        and (math.abs(windowSize.x - inputsLayout.expected.x) > 1 or math.abs(windowSize.y - inputsLayout.expected.y) > 1)
+
+    if inputsLayout.count ~= n then
+        -- Just opened, or another tile count: size the window to the grid at the saved scale,
+        -- shrinking it only if it wouldn't fit on screen.
+        inputsLayout.count = n
+        local screen = ac.getUI().windowSize - overhead - vec2(40, 40)
+        local grid = driverInputs.gridSize(n, columns, scale)
+        local fitScale = scale * math.min(1, screen.x / grid.x, screen.y / grid.y)
+        local target = driverInputs.gridSize(n, columns, math.max(driverInputs.MIN_SCALE, fitScale)) + overhead
+        target = vec2(math.ceil(target.x), math.ceil(target.y))
+        inputsLayout.expected = target
+        inputsLayout.renderScale = math.max(driverInputs.MIN_SCALE, fitScale)
+        -- Resizing through the window accessor doesn't stick (the window keeps its old size), so
+        -- the size constraints pin the window to the target until it has taken it.
+        ac.setWindowSizeConstraints("playbackInputs", target, target)
+        inputsLayout.pinFrames = 0
+    elseif inputsLayout.pinFrames then
+        -- Released once the window is at the target, or after a while if it never gets there.
+        inputsLayout.pinFrames = inputsLayout.pinFrames + 1
+        if not sizeChanged or inputsLayout.pinFrames > 30 then
+            inputsLayout.pinFrames = nil
+            inputsLayout.expected = windowSize
+            ac.setWindowSizeConstraints("playbackInputs", INPUTS_MIN_SIZE, INPUTS_MAX_SIZE)
+        end
+    elseif sizeChanged and ui.mouseDown() then
+        -- The user is dragging the window's edge: fit the tiles to the new size.
+        inputsLayout.resizing = true
+        inputsLayout.expected = windowSize
+        local fitColumns, fitScale = driverInputs.fit(n, space.x, space.y)
+        inputsLayout.renderScale = fitScale
+        inputsLayout.renderColumns = fitColumns
+    end
+    if inputsLayout.resizing and not ui.mouseDown() then
+        inputsLayout.resizing = false
+        state.setInputsLayout(inputsLayout.renderScale, n > 1 and inputsLayout.renderColumns or nil)
+    end
+
+    if inputsLayout.resizing then
+        columns = inputsLayout.renderColumns
+    end
+    scale = inputsLayout.renderScale or scale
+    driverInputs.render(ac.getSim(), cars, columns, scale, space.x, space.y)
 end
 
 local function instructionsView()
@@ -445,15 +526,26 @@ local function obsSettingsView()
     end
 end
 
+-- Collapsible, and collapsed when the app opens (tree nodes start closed).
 local function settingsView()
-    ui.setNextTextBold()
-    ui.text("Settings")
-    ui.separator()
+    ui.pushFont(ui.Font.Title)
+    local isOpen = ui.beginTreeNode("Settings", ui.TreeNodeFlags.Framed)
+    ui.popFont()
+    if not isOpen then return end
     ui.dummy(vec2(0, 4))
 
     ui.pushStyleVar(ui.StyleVar.FrameBorderSize, 1)
     ui.pushStyleColor(ui.StyleColor.Border, rgbm(1,1,1,.2))
 
+    if ui.checkbox("Show Help", state.settings.uiMode == "detailed") then
+        state.settings.uiMode = state.settings.uiMode == "detailed" and "simple" or "detailed"
+        state.settings.settingsini:setAndSave("UI_OPTIONS", "UI_MODE", state.settings.uiMode)
+    end
+    if ui.itemHovered() then
+        ui.setTooltip("Shows instructions and an explanation under each setting")
+    end
+
+    ui.dummy(vec2(0, 4))
     if ui.checkbox("Driver Names", state.init.showDriverNames) then
         state.init.showDriverNames = not state.init.showDriverNames
     end
@@ -473,10 +565,28 @@ local function settingsView()
     end
 
     ui.dummy(vec2(0, 4))
+    if ui.checkbox("Show Relative During Playback", state.settings.showPlaybackRelative) then
+        state.setShowPlaybackRelative(not state.settings.showPlaybackRelative)
+    end
+    if ui.itemHovered() then
+        ui.setTooltip("Opens a window with the cars around the viewed car while replaying")
+    end
+    if ui.checkbox("Show Inputs During Playback", state.settings.showPlaybackInputs) then
+        state.setShowPlaybackInputs(not state.settings.showPlaybackInputs)
+    end
+    if ui.itemHovered() then
+        ui.setTooltip("Opens a window with each driver's pedals, gear, speed and steering while replaying")
+    end
+    if state.settings.uiMode == "detailed" then
+        ui.textWrapped("Each playback window can be moved by dragging its title bar, shown on hover")
+    end
+
+    ui.dummy(vec2(0, 4))
     obsSettingsView()
 
     ui.popStyleColor()
     ui.popStyleVar()
+    ui.endTreeNode()
 end
 
 local function startButtonView()
@@ -533,23 +643,6 @@ local function mainView(sim)
     ui.dummy(vec2(0, 10))
 end
 
-local function uiModeView()
-    ui.setNextTextBold()
-    ui.textWrapped("Show Help")
-    ui.pushStyleVar(ui.StyleVar.FrameBorderSize, 1)
-    ui.pushStyleColor(ui.StyleColor.Border, rgbm(1,1,1,.2))
-    if ui.checkbox("##UI Mode", state.settings.uiMode == "detailed") then
-        if state.settings.uiMode == "detailed" then
-            state.settings.uiMode = "simple"
-            state.settings.settingsini:setAndSave("UI_OPTIONS", "UI_MODE", "simple")
-        else
-            state.settings.uiMode = "detailed"
-            state.settings.settingsini:setAndSave("UI_OPTIONS", "UI_MODE", "detailed")
-        end
-    end
-    ui.popStyleColor()
-    ui.popStyleVar()
-end
 
 local function configView()
     local sim = ac.getSim()
@@ -608,7 +701,6 @@ local function configView()
         end
         ui.dummy(vec2(0, 10))
         mainView(sim)
-        uiModeView()
     end)
 
     -- Arrow in the gap, from Relative towards the perspective list, as a hint that the + next
@@ -623,50 +715,69 @@ local function configView()
     end
 end
 
--- While capturing or previewing, the window shrinks to the run overlay's width, keeping its
--- right edge where it was; afterwards it goes back to its old position and size.
-local savedWindow -- {position, size} while shrunk
-local wasExecuting = false
+-- While capturing or previewing, the main window is closed and the playback windows are open;
+-- afterwards it's the other way round. Called from script.update, since the main window doesn't
+-- render while it's closed. The windows being opened go first, so the app (LAZY = FULL) always
+-- has an open window and isn't unloaded. nil until the first call, which also closes any
+-- playback window CSP reopened from an earlier session.
+local wasExecuting = nil
 
-local function shrinkWindow()
-    local accessor = findAppWindow()
-    if not accessor then return end
-    local position, size = accessor:position(), accessor:size()
-    local width = math.ceil(RUN_WIDTH + ui.windowWidth() - ui.availableSpaceX())
-    if width >= size.x then return end
-    savedWindow = {position = position:clone(), size = size:clone()}
-    ac.setWindowSizeConstraints("main", vec2(width, MIN_HEIGHT), vec2(width, MAX_HEIGHT))
-    windowLimits = {}
-    accessor:resize(vec2(width, size.y))
-    accessor:move(vec2(position.x + size.x - width, position.y))
+-- Default layout, the first time each playback window opens: side by side along the top right
+-- of the screen, list rightmost, then Relative, then Inputs, so none overlap whatever their height.
+local PLACE_ORDER = {playbackList = 0, playbackRelative = 1, playbackInputs = 2}
+local PLACE_WIDTH = 280 -- room per window (content is RUN_WIDTH plus window padding)
+local PLACE_GAP = 10
+local PLACE_MARGIN = vec2(20, 80) -- from the screen's right and top edges
+
+function findWindow(id)
+    local suffix = "_" .. id
+    for _, w in ipairs(ac.getAppWindows()) do
+        if w.name:sub(-#suffix) == suffix
+            and (w.name:find("LFM Auto Report", 1, true) or w.name:find("LFMAutoReport", 1, true)) then
+            local accessor = ac.accessAppWindow(w.name)
+            if accessor and accessor:valid() then return accessor end
+        end
+    end
+    return nil
 end
 
-local function restoreWindow()
-    if not savedWindow then return end
-    local saved = savedWindow
-    savedWindow = nil
-    -- Loose limits so the old size isn't clamped; configView sets the real ones next frame.
-    ac.setWindowSizeConstraints("main", vec2(0, MIN_HEIGHT), vec2(100000, MAX_HEIGHT))
-    windowLimits = {}
-    local accessor = findAppWindow()
-    if not accessor then return end
-    accessor:resize(saved.size)
-    accessor:move(saved.position)
+-- Tried every frame while executing: a window may not exist yet in the frame it's opened.
+local function placeNewWindows()
+    for id, slot in pairs(PLACE_ORDER) do
+        if not state.settings.playbackPlaced[id] and ac.isWindowOpen(id) then
+            local accessor = findWindow(id)
+            if accessor then
+                local screenW = ac.getUI().windowSize.x
+                local x = screenW - PLACE_MARGIN.x - (slot + 1) * PLACE_WIDTH - slot * PLACE_GAP
+                accessor:move(vec2(math.max(0, x), PLACE_MARGIN.y))
+                state.markPlaybackPlaced(id)
+            end
+        end
+    end
+end
+
+function VIEW.update()
+    local executing = state.running.isExecuting
+    if executing then placeNewWindows() end
+    if executing == wasExecuting then return end
+    wasExecuting = executing
+    if executing then
+        -- The perspective list (with Cancel) always opens; the others follow their settings.
+        ac.setWindowOpen("playbackList", true)
+        ac.setWindowOpen("playbackRelative", state.settings.showPlaybackRelative)
+        ac.setWindowOpen("playbackInputs", state.settings.showPlaybackInputs)
+        ac.setWindowOpen("main", false)
+    else
+        inputsLayout = {} -- so the Inputs window is sized again next time it opens
+        ac.setWindowOpen("main", true)
+        for _, id in ipairs(PLAYBACK_WINDOWS) do ac.setWindowOpen(id, false) end
+    end
 end
 
 function VIEW.render()
-    local executing = state.running.isExecuting
-    if executing ~= wasExecuting then
-        wasExecuting = executing
-        if executing then shrinkWindow() else restoreWindow() end
-    end
-    if executing then
-        ac.setWindowBackground('main', rgbm(0,0,0,0))
-        runView()
-    else
-        ac.setWindowBackground('main', nil)
-        configView()
-    end
+    -- Closed while executing; this covers the frame before update closes it.
+    if state.running.isExecuting then return end
+    configView()
 end
 
 return VIEW

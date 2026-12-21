@@ -46,6 +46,11 @@ local STATE = {
         timelineHidden = {},       -- event kind -> true when unchecked in the Timeline
         timelineFilterVersion = 0, -- bumped on every change so the Timeline regroups
         timelineFiltersOpen = false, -- Filters section expanded
+        showPlaybackRelative = true, -- Relative window during playback
+        showPlaybackInputs = true,   -- driver inputs window during playback
+        playbackPlaced = {},         -- playback window ID -> true once given its first position
+        inputsScale = 1,             -- driver input tile scale, set by resizing its window
+        inputsColumns = 2,           -- driver input tiles per row
     },
     running = {
         isExecuting = false,
@@ -70,7 +75,47 @@ function STATE.loadSettings()
     end
     STATE.init.incidentDurationSec = STATE.settings.settingsini:get("JOB_SETTINGS", "DEFAULT_DURATION_SECONDS", 7)
     conditions.setEnabled(STATE.settings.settingsini:get("UI_OPTIONS", "CLEAR_CONDITIONS", 0) == 1)
+    STATE.settings.showPlaybackRelative = STATE.settings.settingsini:get("UI_OPTIONS", "PLAYBACK_RELATIVE", 1) == 1
+    STATE.settings.showPlaybackInputs = STATE.settings.settingsini:get("UI_OPTIONS", "PLAYBACK_INPUTS", 1) == 1
+    for _, id in ipairs(STATE.settings.settingsini:get("UI_OPTIONS", "PLAYBACK_PLACED", {})) do
+        if id ~= "" then STATE.settings.playbackPlaced[id] = true end
+    end
+    STATE.settings.inputsScale = STATE.settings.settingsini:get("UI_OPTIONS", "PLAYBACK_INPUTS_SCALE", 1)
+    STATE.settings.inputsColumns = STATE.settings.settingsini:get("UI_OPTIONS", "PLAYBACK_INPUTS_COLUMNS", 2)
     recorder.loadSettings(STATE.settings.settingsini)
+end
+
+-- Driver input tile scale and tiles per row, from the user's last resize of the Inputs window.
+-- columns is nil when the resize showed one tile, which says nothing about how to lay out several.
+function STATE.setInputsLayout(scale, columns)
+    STATE.settings.inputsScale = scale
+    STATE.settings.settingsini:set("UI_OPTIONS", "PLAYBACK_INPUTS_SCALE", math.floor(scale * 1000 + 0.5) / 1000)
+    if columns then
+        STATE.settings.inputsColumns = columns
+        STATE.settings.settingsini:set("UI_OPTIONS", "PLAYBACK_INPUTS_COLUMNS", columns)
+    end
+    STATE.settings.settingsini:save()
+end
+
+-- Playback windows get a default position the first time they open; after that CSP remembers
+-- wherever the user puts them. Saved in settings.ini so it happens only once.
+function STATE.markPlaybackPlaced(id)
+    STATE.settings.playbackPlaced[id] = true
+    local list = {}
+    for placed in pairs(STATE.settings.playbackPlaced) do table.insert(list, placed) end
+    table.sort(list)
+    STATE.settings.settingsini:setAndSave("UI_OPTIONS", "PLAYBACK_PLACED", list)
+end
+
+-- Optional playback windows: the Relative leaderboard and the driver inputs. Saved in settings.ini.
+function STATE.setShowPlaybackRelative(on)
+    STATE.settings.showPlaybackRelative = on
+    STATE.settings.settingsini:setAndSave("UI_OPTIONS", "PLAYBACK_RELATIVE", on and 1 or 0)
+end
+
+function STATE.setShowPlaybackInputs(on)
+    STATE.settings.showPlaybackInputs = on
+    STATE.settings.settingsini:setAndSave("UI_OPTIONS", "PLAYBACK_INPUTS", on and 1 or 0)
 end
 
 -- Clear weather and noon sun for the replay. Saved in settings.ini.

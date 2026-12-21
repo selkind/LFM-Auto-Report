@@ -23,6 +23,18 @@ function windowMain()
     view.render()
 end
 
+function windowPlaybackList()
+    view.renderPlaybackList()
+end
+
+function windowPlaybackRelative()
+    view.renderPlaybackRelative()
+end
+
+function windowPlaybackInputs()
+    view.renderPlaybackInputs()
+end
+
 local function nextPass()
     state.running.currentPass = state.running.currentPass + 1
     if state.running.currentPass > #state.running.passes then
@@ -86,6 +98,7 @@ end
 function script.update(dt)
     conditions.update(dt)
     state.updateReplayPause()
+    view.update()
 
     if not state.running.isExecuting then
         -- The replay file scan runs a few milliseconds per frame, only while not recording.
